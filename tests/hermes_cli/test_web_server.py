@@ -258,9 +258,6 @@ class TestWebServerEndpoints:
         self.client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
 
 
-
-
-
     def test_messaging_platforms_profile_scopes_gateway_reads(self, monkeypatch):
         """?profile=<name> must resolve liveness from the profile's own home.
 
@@ -304,22 +301,14 @@ class TestWebServerEndpoints:
         assert seen["expected_home"] == worker_home
 
 
-
-
     def test_gateway_drain_bad_action_400(self):
         resp = self.client.post("/api/gateway/drain", json={"action": "explode"})
         assert resp.status_code == 400
 
 
-
-
     @staticmethod
     def _provider_field_map(payload):
         return {field["key"]: field for field in payload["fields"]}
-
-
-
-
 
 
     def test_declared_surface_put_writes_config_and_secret(self):
@@ -346,10 +335,6 @@ class TestWebServerEndpoints:
         assert provider_config["mode"] == "local_external"
         assert provider_config["api_url"] == "http://localhost:8888"
         assert "api_key" not in provider_config
-
-
-
-
 
 
     def test_post_memory_provider_setup_routes_pip_through_lazy_deps(self, monkeypatch):
@@ -395,9 +380,6 @@ class TestWebServerEndpoints:
         assert pip_rows and pip_rows[0]["status"] == "installed"
         assert "--target /opt/data/lazy-packages" in pip_rows[0]["command"]
         assert installed == [("honcho-ai",)]
-
-
-
 
 
     def test_put_memory_provider_config_writes_config_and_secret(self):
@@ -453,8 +435,6 @@ class TestWebServerEndpoints:
         assert fields["api_key"]["is_set"] is True
         assert fields["api_key"]["value"] == ""
         assert "secret-value" not in json.dumps(data)
-
-
 
 
     # ── Memory provider config (Honcho host-block backend) ──────────────
@@ -543,13 +523,7 @@ class TestWebServerEndpoints:
         assert "secret-value" not in json.dumps(data)
 
 
-
-
-
     # ── GET /api/media (remote image display) ───────────────────────────
-
-
-
 
 
     def test_get_media_requires_auth(self):
@@ -565,12 +539,7 @@ class TestWebServerEndpoints:
     # ── POST /api/chat/image-upload (browser clipboard/drop images) ─────
 
 
-
-
-
     # ── Dashboard font override ─────────────────────────────────────────
-
-
 
 
     def _create_session_with_heavy_fields(self, session_id: str) -> None:
@@ -586,10 +555,6 @@ class TestWebServerEndpoints:
             )
         finally:
             db.close()
-
-
-
-
 
 
     def test_import_sessions_endpoint_imports_exported_json(self):
@@ -640,17 +605,6 @@ class TestWebServerEndpoints:
         ]
 
 
-
-
-
-
-
-
-
-
-
-
-
     def test_latest_descendant_survives_parent_cycle(self):
         """Regression for the #39140 CTE salvage: a corrupted parent chain
         that loops (a -> b -> a) must terminate (UNION dedup) instead of
@@ -674,18 +628,98 @@ class TestWebServerEndpoints:
         assert resp.status_code == 200
         assert resp.json()["session_id"] == "cyc-b"
 
+    def test_latest_descendant_skips_delegate_branch_tool_children(self):
+        """Branch/delegate/tool children carry parent_session_id but are not
+        resume continuations: resuming a chat that spawned a subagent must
+        reload the chat, not the subagent transcript (same guards as
+        SessionDB.resolve_resume_session_id)."""
+        from hermes_state import SessionDB
 
+        db = SessionDB()
+        try:
+            db.create_session(session_id="chat-root", source="cli")
+            db.create_session(
+                session_id="delegate-child",
+                source="subagent",
+                parent_session_id="chat-root",
+                model_config={"_delegate_from": "chat-root"},
+            )
+            db.create_session(
+                session_id="branch-child",
+                source="cli",
+                parent_session_id="chat-root",
+                model_config={"_branched_from": "chat-root"},
+            )
+            db.create_session(
+                session_id="tool-child",
+                source="tool",
+                parent_session_id="chat-root",
+            )
+            # The excluded child's own subtree must be unreachable too: the
+            # walk must never enroll descendants of a skipped child.
+            db.create_session(
+                session_id="delegate-grandchild",
+                source="cli",
+                parent_session_id="delegate-child",
+            )
+            base = 1_700_000_000
+            ordered = [
+                "chat-root",
+                "delegate-child",
+                "branch-child",
+                "tool-child",
+                "delegate-grandchild",
+            ]
+            for i, sid in enumerate(ordered):
+                db._conn.execute(
+                    "UPDATE sessions SET started_at=? WHERE id=?",
+                    (base + i * 100, sid),
+                )
+            db._conn.commit()
+        finally:
+            db.close()
 
+        resp = self.client.get("/api/sessions/chat-root/latest-descendant")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["session_id"] == "chat-root"
+        assert body["changed"] is False
 
+    def test_latest_descendant_still_follows_plain_children(self):
+        """Positive control for the lineage guard: a plain continuation child
+        (e.g. created by /model) is still followed to the newest leaf, even
+        when a newer delegate sibling exists."""
+        from hermes_state import SessionDB
 
+        db = SessionDB()
+        try:
+            db.create_session(session_id="plain-root", source="cli")
+            db.create_session(
+                session_id="plain-tip",
+                source="cli",
+                parent_session_id="plain-root",
+            )
+            db.create_session(
+                session_id="delegate-decoy",
+                source="subagent",
+                parent_session_id="plain-root",
+                model_config={"_delegate_from": "plain-root"},
+            )
+            base = 1_700_000_000
+            for i, sid in enumerate(["plain-root", "plain-tip", "delegate-decoy"]):
+                db._conn.execute(
+                    "UPDATE sessions SET started_at=? WHERE id=?",
+                    (base + i * 100, sid),
+                )
+            db._conn.commit()
+        finally:
+            db.close()
 
-
-
-
-
-
-
-
+        resp = self.client.get("/api/sessions/plain-root/latest-descendant")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["session_id"] == "plain-tip"
+        assert body["path"] == ["plain-root", "plain-tip"]
 
 
     def test_update_hermes_returns_docker_guidance_without_spawning(self, monkeypatch):
@@ -725,21 +759,10 @@ class TestWebServerEndpoints:
         assert any("docker pull nousresearch/hermes-agent:latest" in line for line in status_data["lines"])
 
 
-
-
-
-
-
-
     def _schema_provider_options(self, key):
         resp = self.client.get("/api/config/schema")
         assert resp.status_code == 200
         return resp.json()["fields"][key]["options"]
-
-
-
-
-
 
 
     def test_platform_scoped_messaging_env_vars_are_channel_managed(self):
@@ -766,7 +789,6 @@ class TestWebServerEndpoints:
         assert "MATTERMOST_TOKEN" in managed
         assert "GATEWAY_PROXY_URL" not in managed
         assert "GATEWAY_PROXY_URL" in _MESSAGING_KEYS_PAGE_KEYS
-
 
 
     def test_model_set_maps_unknown_vendor_to_aggregator(self, monkeypatch):
@@ -797,12 +819,6 @@ class TestWebServerEndpoints:
         assert data["model"] == "moonshotai/kimi-k2.6"
 
 
-
-
-
-
-
-
     def test_reveal_env_var(self, tmp_path):
         """POST /api/env/reveal should return the real unredacted value."""
         from hermes_cli.config import save_env_value
@@ -817,8 +833,6 @@ class TestWebServerEndpoints:
         data = resp.json()
         assert data["key"] == "TEST_REVEAL_KEY"
         assert data["value"] == "super-secret-value-12345"
-
-
 
 
     def test_reveal_env_var_custom_session_header_ignores_proxy_authorization(self, tmp_path):
@@ -852,10 +866,6 @@ class TestWebServerEndpoints:
         )
 
         assert resp.status_code == 200
-
-
-
-
 
 
     def test_messaging_catalog_prefers_plugin_label_over_enum_pseudo_member(self):
@@ -893,14 +903,6 @@ class TestWebServerEndpoints:
             platform_registry.unregister("pseudofake")
             Platform._value2member_map_.pop("pseudofake", None)
             Platform._member_map_.pop("PSEUDOFAKE", None)
-
-
-
-
-
-
-
-
 
 
     def test_telegram_onboarding_apply_reports_restart_failure_after_save(
@@ -966,9 +968,6 @@ class TestWebServerEndpoints:
         assert load_config()["platforms"]["telegram"]["enabled"] is True
 
 
-
-
-
     def test_unauthenticated_api_blocked(self):
         """API requests without the session token should be rejected."""
         from starlette.testclient import TestClient
@@ -988,11 +987,6 @@ class TestWebServerEndpoints:
         assert resp.status_code == 401
         resp = self.client.get("/api/dashboard/plugins/rescan")
         assert resp.status_code == 200
-
-
-
-
-
 
 
     def test_parse_model_ids_handles_openai_and_bare_shapes(self):
@@ -1064,10 +1058,6 @@ class TestWebServerEndpoints:
         )
 
 
-
-
-
-
     def _seed_custom_provider_with_key(self):
         from hermes_cli.config import load_config, save_config
 
@@ -1126,7 +1116,6 @@ class TestWebServerEndpoints:
         assert not model_cfg.get("base_url"), "deleted endpoint's host still routed to"
         assert not model_cfg.get("provider")
         assert not get_env_value(env_var), "deleted endpoint's key still in .env"
-
 
 
     def test_custom_endpoint_save_keeps_the_api_key_out_of_config(self):
@@ -1274,11 +1263,6 @@ class TestWebServerEndpoints:
         assert model_cfg["api_key"] == "sk-legacy"
 
 
-
-
-
-
-
 # ---------------------------------------------------------------------------
 # _build_schema_from_config tests
 # ---------------------------------------------------------------------------
@@ -1301,7 +1285,6 @@ class TestBuildSchemaFromConfig:
         assert "node24" in runtime_entry["options"]
         assert "python3.13" in runtime_entry["options"]
         assert len(runtime_entry["options"]) >= 3
-
 
 
     def test_timezone_field_is_searchable_select(self):
@@ -1351,11 +1334,6 @@ class TestBuildSchemaFromConfig:
         assert web_server.CONFIG_SCHEMA["memory.provider"] is not fields["memory.provider"]
 
 
-
-
-
-
-
     def test_no_single_field_categories(self):
         """After merging, no category should have just 1 field."""
         from hermes_cli.web_server import CONFIG_SCHEMA
@@ -1382,10 +1360,6 @@ class TestConfigRoundTrip:
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
         self.client = TestClient(app)
         self.client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
-
-
-
-
 
 
     def test_round_trip_preserves_schema_invisible_nested_keys(self):
@@ -1482,10 +1456,7 @@ class TestNewEndpoints:
     # --- Automation Blueprints ---
 
 
-
-
     # --- Profiles ---
-
 
 
     def test_profiles_create_builder_mcp_auth_is_profile_scoped(
@@ -1570,18 +1541,7 @@ class TestNewEndpoints:
         assert not (root / ".env").exists()
 
 
-
     # --- New profiles endpoints: active / description / model / describe-auto ---
-
-
-
-
-
-
-
-
-
-
 
 
     def test_discord_toolsets_read_and_write_discord_platform(self):
@@ -1694,10 +1654,6 @@ class TestNewEndpoints:
         assert by_name["ElevenLabs"]["status"] == "needs_keys"
 
 
-
-
-
-
     def test_select_managed_nous_provider_reports_needs_nous_auth(self, monkeypatch):
         """Selecting a managed Nous row while logged out flags needs_nous_auth.
 
@@ -1732,7 +1688,6 @@ class TestNewEndpoints:
 
 
     # -- Web capability split (search vs extract backends) ------------------
-
 
 
     def test_select_web_search_backend_matches_runtime_resolution(self, monkeypatch):
@@ -1779,9 +1734,6 @@ class TestNewEndpoints:
     # -- Terminal execution backend picker ---------------------------------
 
 
-
-
-
     def test_terminal_ssh_probe_ready_when_configured(self, monkeypatch):
         """SSH host + user in config.yaml -> ready."""
         import hermes_cli.web_server as web_server
@@ -1798,13 +1750,6 @@ class TestNewEndpoints:
         ssh = next(r for r in body["backends"] if r["name"] == "ssh")
         assert ssh["status"] == "ready"
         assert "hermes@devbox.example.com" in ssh["detail"]
-
-
-
-
-
-
-
 
 
     def test_analytics_usage_includes_skill_breakdown(self):
@@ -2057,8 +2002,6 @@ class TestProbeGatewayHealth:
         assert alive is False
         assert body is None
         assert timeouts == [0.75, 0.75]
-
-
 
 
     def test_detailed_fails_falls_back_to_simple_health(self, monkeypatch):
@@ -2333,9 +2276,6 @@ class TestNormaliseThemeDefinition:
         assert result["palette"]["foreground"]["alpha"] == 0.0
 
 
-
-
-
 class TestDiscoverUserThemes:
     """Tests for _discover_user_themes() — scans ~/.hermes/dashboard-themes/."""
 
@@ -2446,10 +2386,6 @@ class TestThemeBootstrapCSS:
         assert "#0a1628" not in css.split("html,body")[1]
 
 
-
-
-
-
     @staticmethod
     def _mount_spa_client(tmp_path, monkeypatch):
         from fastapi import FastAPI
@@ -2484,15 +2420,10 @@ class TestThemeBootstrapCSS:
         assert "hermes-theme-bootstrap" in head
 
 
-
-
 class TestNormaliseThemeExtensions:
     """Tests for the extended normaliser fields (assets, customCSS,
     componentStyles, layoutVariant) — the surfaces themes use to reskin
     the dashboard without shipping code."""
-
-
-
 
 
     def test_custom_css_passthrough_and_capped(self):
@@ -2530,8 +2461,6 @@ class TestNormaliseThemeExtensions:
         }
         assert r["componentStyles"]["header"]["background"].startswith("linear-gradient")
         assert "rogueBucket" not in r["componentStyles"]
-
-
 
 
 class TestDeleteSessionEndpoint:
@@ -2656,8 +2585,6 @@ class TestBulkDeleteSessionsEndpoint:
             assert db.get_session("c") is not None
         finally:
             db.close()
-
-
 
 
     def test_route_order_not_shadowed_by_session_id(self):
@@ -2966,8 +2893,6 @@ class TestDashboardPluginManifestExtensions:
         assert any(p["name"] == "skin-home" for p in plugins)
 
 
-
-
 # ---------------------------------------------------------------------------
 # /api/pty WebSocket — terminal bridge for the dashboard "Chat" tab.
 #
@@ -3011,7 +2936,6 @@ class TestPtyWebSocket:
         return f"/api/pty?{urlencode(q)}"
 
 
-
     def test_tui_python_command_uses_child_path(self, tmp_path):
         """Bare Python commands are resolved from the TUI child's PATH."""
         import hermes_cli.main as main_mod
@@ -3032,9 +2956,6 @@ class TestPtyWebSocket:
         main_mod._apply_tui_python_env(env)
 
         assert env["HERMES_PYTHON"] == command
-
-
-
 
 
     def test_resolve_chat_argv_async_uses_worker_thread(self, monkeypatch):
@@ -3100,10 +3021,6 @@ class TestPtyWebSocket:
             assert expect_detail in notice
 
 
-
-
-
-
     def test_unavailable_platform_closes_with_message(self, monkeypatch):
         from hermes_cli.pty_bridge import PtyUnavailableError
 
@@ -3124,7 +3041,6 @@ class TestPtyWebSocket:
             # Expect a final text frame with the error message, then close.
             msg = conn.receive_text()
             assert "pty missing" in msg or "unavailable" in msg.lower() or "pty" in msg.lower()
-
 
 
     def test_pub_broadcasts_to_events_subscribers(self):
@@ -3318,12 +3234,10 @@ class TestValidateProviderCredential:
         return self.client.post("/api/providers/validate", json={"key": key, "value": value})
 
 
-
     def test_network_error_is_unreachable_not_blocking(self, monkeypatch):
         monkeypatch.setattr("httpx.Client", _fake_httpx_client(raise_exc=True))
         data = self._post("OPENROUTER_API_KEY", "sk-real").json()
         assert data["ok"] is False and data["reachable"] is False
-
 
 
     def test_local_endpoint_forwards_api_key_as_bearer(self, monkeypatch):
@@ -3472,11 +3386,7 @@ class TestDashboardComponentHealth:
     # -- middleware -------------------------------------------------------
 
 
-
-
     # -- /api/status components ------------------------------------------
-
-
 
 
     def test_public_component_payload_carries_no_secret_bearing_fields(self):
@@ -3516,5 +3426,4 @@ class TestDashboardComponentHealth:
         assert self.ws.DASHBOARD_HEALTH.selftest_status == "failing"
         assert self.ws.DASHBOARD_HEALTH.selftest_http_status == 500
         assert self.ws.DASHBOARD_HEALTH.snapshot()["status"] == "degraded"
-
 
