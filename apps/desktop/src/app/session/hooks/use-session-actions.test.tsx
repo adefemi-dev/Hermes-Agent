@@ -948,6 +948,7 @@ describe('resumeSession failure recovery', () => {
             storedSessionId: 'stored-1',
             streamId: null,
             turnGeneration: 0,
+            turnStateRevision: 0,
             turnStartedAt: null,
             usage: null,
             yolo: false
