@@ -1,4 +1,3 @@
-import { closeActiveTerminal } from '@/app/right-sidebar/terminal/terminals'
 import { closeFocusedSessionTab } from '@/components/pane-shell/tree/store'
 import { isFocusWithin } from '@/lib/keybinds/combo'
 import { $previewTabs, closeActiveRightRailTab } from '@/store/preview'
@@ -6,7 +5,8 @@ import { closeSessionTile, nextSessionTileForWorkspace } from '@/store/session-s
 
 /**
  * ⌘W — close the tab of the context you're in, by precedence:
- *   1. a focused terminal → its active terminal tab,
+ *   1. a focused terminal → pass through; Ctrl+W is a readline
+ *      delete-word-back command inside a terminal, not a close-tab shortcut,
  *   2. right-rail tabs (live preview and/or file peeks),
  *   3. the FOCUSED chat zone → its active tab (a session tile stacked into it).
  *   4. the workspace tab itself, when session tabs are stacked with it:
@@ -25,9 +25,11 @@ import { closeSessionTile, nextSessionTileForWorkspace } from '@/store/session-s
  */
 export function closeActiveTab(loadSessionIntoWorkspace?: (storedSessionId: string) => void): boolean {
   if (isFocusWithin('[data-terminal]')) {
-    closeActiveTerminal()
-
-    return true
+    // Terminal focused: Ctrl+W/Cmd+W is a readline word-delete command,
+    // not a close-tab shortcut. Let it pass through so the shell sees it.
+    // The terminal tab can be closed via the close button, context menu,
+    // or by clicking elsewhere first.
+    return false
   }
 
   // Gate on tab *presence*, not on the selection: a stale `$rightRailActiveTabId`
