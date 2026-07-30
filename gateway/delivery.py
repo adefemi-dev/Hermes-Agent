@@ -469,6 +469,20 @@ class DeliveryRouter:
             raise ValueError(f"No adapter configured for {target.platform.value}")
         adapter = transport.adapter
 
+        # Bare platform targets (e.g. `DeliveryTarget.parse("telegram")`) carry
+        # `chat_id=None` to mean "home channel". Resolve that intent before the
+        # chat_id guard so configured home channels route correctly. The legacy
+        # "No chat ID" error is preserved when no home channel is configured
+        # (issue #13704). `target.is_explicit` is the safety guard — explicit
+        # `telegram:123` targets must never be rewritten.
+        if not target.chat_id and not target.is_explicit:
+            home = self.config.get_home_channel(target.platform)
+            if home is not None:
+                target.chat_id = home.chat_id
+                if home.thread_id:
+                    metadata = dict(metadata or {})
+                    metadata.setdefault("thread_id", home.thread_id)
+
         if not target.chat_id:
             raise ValueError(f"No chat ID for {target.platform.value} delivery")
         

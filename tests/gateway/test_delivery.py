@@ -329,3 +329,123 @@ async def test_long_output_truncated_for_non_chunking_adapter(tmp_path, monkeypa
     assert saved_files[0].read_text() == long_content
 
 
+# ---------------------------------------------------------------------------
+# Bare platform targets resolve configured home channels (issue #13704)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bare_platform_target_resolves_configured_home_channel(tmp_path, monkeypatch):
+    """Issue #13704: `DeliveryTarget.parse("telegram")` must route to the
+    configured home channel rather than raising "No chat ID".
+
+    Regression: the parser correctly produces ``chat_id=None`` to mean
+    "home channel", but ``_deliver_to_platform`` raised before resolving
+    that intent. Verify the fix routes the send through the home channel.
+    """
+    monkeypatch.setattr("gateway.delivery.get_hermes_home", lambda: tmp_path)
+    adapter = RecordingAdapter()
+    cfg = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                enabled=True,
+                token="x",
+                home_channel=HomeChannel(
+                    platform=Platform.TELEGRAM,
+                    chat_id="home123",
+                    name="Home",
+                ),
+            )
+        }
+    )
+    router = DeliveryRouter(cfg, adapters={Platform.TELEGRAM: adapter})
+    target = DeliveryTarget.parse("telegram")
+
+    result = await router.deliver("hello", [target])
+
+    # After bare-platform resolution, `target.chat_id` is rewritten to the home
+    # channel's chat_id, so `target.to_string()` (which keys `results`) reads
+    # "telegram:home123". The previous bare "telegram" key vanishes because
+    # the resolution happens before the deliver loop's result-keying step.
+    assert result == {"telegram:home123": {"success": True, "result": {"success": True}}}
+    assert adapter.calls == [{"chat_id": "home123", "content": "hello", "metadata": None}]
+
+
+@pytest.mark.asyncio
+async def test_bare_platform_target_propagates_home_channel_thread_id(tmp_path, monkeypatch):
+    """Bare-platform resolution must also propagate ``thread_id`` from the
+    configured home channel so messages land in the right conversation.
+    """
+    monkeypatch.setattr("gateway.delivery.get_hermes_home", lambda: tmp_path)
+    adapter = RecordingAdapter()
+    cfg = GatewayConfig(
+        platforms={
+            Platform.DISCORD: PlatformConfig(
+                enabled=True,
+                token="x",
+                home_channel=HomeChannel(
+                    platform=Platform.DISCORD,
+                    chat_id="home-discord",
+                    name="Home",
+                    thread_id="thread-99",
+                ),
+            )
+        }
+    )
+    router = DeliveryRouter(cfg, adapters={Platform.DISCORD: adapter})
+    target = DeliveryTarget.parse("discord")
+
+    await router._deliver_to_platform(target, "hi", metadata=None)
+
+    assert len(adapter.calls) == 1
+    assert adapter.calls[0]["chat_id"] == "home-discord"
+    assert adapter.calls[0]["metadata"] == {"thread_id": "thread-99"}
+
+
+@pytest.mark.asyncio
+async def test_bare_platform_target_without_home_channel_still_raises(tmp_path, monkeypatch):
+    """When no home_channel is configured for the platform, preserve the
+    legacy error message verbatim so existing callers don't see a silent
+    behavior change.
+    """
+    monkeypatch.setattr("gateway.delivery.get_hermes_home", lambda: tmp_path)
+    adapter = RecordingAdapter()
+    router = DeliveryRouter(GatewayConfig(), adapters={Platform.SLACK: adapter})
+    target = DeliveryTarget.parse("slack")
+
+    result = await router.deliver("hello", [target])
+
+    assert result == {
+        "slack": {"success": False, "error": "No chat ID for slack delivery"}
+    }
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_explicit_platform_chat_id_overrides_home_channel(tmp_path, monkeypatch):
+    """Explicit ``telegram:123`` targets must continue to use the explicit
+    chat_id, never the configured home channel (sanity guard).
+    """
+    monkeypatch.setattr("gateway.delivery.get_hermes_home", lambda: tmp_path)
+    adapter = RecordingAdapter()
+    cfg = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                enabled=True,
+                token="x",
+                home_channel=HomeChannel(
+                    platform=Platform.TELEGRAM,
+                    chat_id="home123",
+                    name="Home",
+                ),
+            )
+        }
+    )
+    router = DeliveryRouter(cfg, adapters={Platform.TELEGRAM: adapter})
+    target = DeliveryTarget.parse("telegram:987")
+
+    await router._deliver_to_platform(target, "explicit", metadata=None)
+
+    assert adapter.calls == [{"chat_id": "987", "content": "explicit", "metadata": None}]
+
+
