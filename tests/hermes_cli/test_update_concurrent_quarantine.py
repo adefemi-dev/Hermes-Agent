@@ -270,6 +270,98 @@ def test_pause_windows_gateways_for_update_stops_profile_and_unmapped_pids(
     assert "Restart manually after update" not in captured
 
 
+@patch.object(cli_main, "_is_windows", return_value=True)
+def test_pause_windows_gateways_discovers_venv_gateway_missed_by_registry(
+    _winp,
+    monkeypatch,
+):
+    """A venv-holder gateway must be paused even if gateway PID discovery misses it."""
+    import gateway.status as status_mod
+    import hermes_cli.gateway as gateway_mod
+    import hermes_cli.gateway_windows as gateway_windows
+
+    monkeypatch.setattr(gateway_mod, "find_gateway_pids", lambda **_k: [])
+    monkeypatch.setattr(gateway_mod, "find_profile_gateway_processes", lambda **_k: [])
+    monkeypatch.setattr(gateway_windows, "is_installed", lambda: False)
+    monkeypatch.setattr(
+        cli_main,
+        "_detect_venv_python_processes",
+        lambda *, truncate_cmdline: [
+            (202, "python.exe", r"C:\\Hermes\\venv\\Scripts\\python.exe -m hermes_cli.main gateway run --replace")
+        ],
+    )
+    monkeypatch.setattr(
+        gateway_mod,
+        "_capture_gateway_argv",
+        lambda _pid: ["python.exe", "-m", "hermes_cli.main", "gateway", "run", "--replace"],
+    )
+    monkeypatch.setattr(gateway_mod, "_get_restart_drain_timeout", lambda: 0.1)
+    monkeypatch.setattr(cli_main, "_wait_for_windows_update_gateway_exit", lambda *_a, **_k: set())
+    terminated = []
+    monkeypatch.setattr(
+        status_mod,
+        "terminate_pid",
+        lambda pid, force=False: terminated.append((pid, force)),
+    )
+
+    token = cli_main._pause_windows_gateways_for_update()
+
+    assert token["unmapped_pids"] == [202]
+    assert token["unmapped"] == [
+        {
+            "pid": 202,
+            "argv": ["python.exe", "-m", "hermes_cli.main", "gateway", "run", "--replace"],
+        }
+    ]
+    assert terminated == [(202, True)]
+
+
+@patch.object(cli_main, "_is_windows", return_value=True)
+def test_pause_windows_gateways_uses_full_venv_command_line_for_gateway_matching(
+    _winp,
+    monkeypatch,
+):
+    """A truncated ``gateway status`` command must never be force-killed.
+
+    A bare ``gateway`` is valid shorthand for ``gateway run``. Therefore the
+    update path must use the detector's full command line for process identity,
+    rather than its short display form.
+    """
+    import gateway.status as status_mod
+    import hermes_cli.gateway as gateway_mod
+    import hermes_cli.gateway_windows as gateway_windows
+
+    monkeypatch.setattr(gateway_mod, "find_gateway_pids", lambda **_k: [])
+    monkeypatch.setattr(gateway_mod, "find_profile_gateway_processes", lambda **_k: [])
+    monkeypatch.setattr(gateway_windows, "is_installed", lambda: False)
+    detector_calls = []
+
+    def fake_detector(*, truncate_cmdline):
+        detector_calls.append(truncate_cmdline)
+        return [
+            (
+                203,
+                "python.exe",
+                r"C:\\very-long-install-path\\venv\\Scripts\\python.exe -m hermes_cli.main gateway status",
+            )
+        ]
+
+    monkeypatch.setattr(cli_main, "_detect_venv_python_processes", fake_detector)
+    terminated = []
+    monkeypatch.setattr(
+        status_mod,
+        "terminate_pid",
+        lambda pid, force=False: terminated.append((pid, force)),
+    )
+
+    token = cli_main._pause_windows_gateways_for_update()
+
+    assert detector_calls == [False]
+    assert token is None
+    assert terminated == []
+
+
+
 
 
 
