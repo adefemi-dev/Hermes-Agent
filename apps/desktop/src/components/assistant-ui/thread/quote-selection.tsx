@@ -13,16 +13,23 @@ export function quoteSelectedText(text: string): string {
     .join('\n')
 }
 
+export function hasSelectedTextWithin(target: EventTarget | null): boolean {
+  const container = target instanceof Node ? target : null
+  const selection = window.getSelection()
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+
+  return Boolean(container && selection?.toString().trim() && range && container.contains(range.commonAncestorContainer))
+}
+
 export function QuoteSelectionContextMenu({ children }: { children: ReactElement }) {
   const { t } = useI18n()
   const selectedTextRef = useRef('')
 
   const handleContextMenu = useCallback((event: MouseEvent) => {
     const selection = window.getSelection()
-    const range = selection?.rangeCount ? selection.getRangeAt(0) : null
     const text = selection?.toString() ?? ''
 
-    if (!text.trim() || !range || !event.currentTarget.contains(range.commonAncestorContainer)) {
+    if (!hasSelectedTextWithin(event.currentTarget)) {
       selectedTextRef.current = ''
       event.preventDefault()
       return
