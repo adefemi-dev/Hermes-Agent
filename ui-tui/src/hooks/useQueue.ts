@@ -82,6 +82,31 @@ export function createSessionQueueManager() {
     enqueue: (text: string) => {
       currentRef.current.push(text)
     },
+    /**
+     * Append (or unshift) into `sessionId`'s bucket regardless of which session
+     * is live right now — the path asynchronous requeues must use.
+     *
+     * `enqueue` writes through `currentRef`, so anything that resolves after a
+     * session switch lands in the wrong session's queue and the drain effect
+     * then sends it into that session. Callers that started a request against a
+     * known session capture its id and come back through here.
+     *
+     * The bucket is resolved by KEY at write time rather than by capturing the
+     * array up front: `setSession` drains the no-session bucket into the
+     * arriving session and leaves that array orphaned, so a captured reference
+     * can go stale. `sessionId` is deliberately non-nullable — an async requeue
+     * keyed to "no session" would land in exactly that orphaned bucket.
+     */
+    enqueueTo: (sessionId: string, text: string, opts: { front?: boolean } = {}) => {
+      const bucket = bucketFor(sessionId)
+
+      if (opts.front) {
+        bucket.unshift(text)
+      } else {
+        bucket.push(text)
+      }
+    },
+    isActive: (sessionId: string) => sessionKey === sessionId,
     remove: (i: number) => removeAtInPlace(currentRef.current, i),
     replace: (i: number, text: string) => {
       currentRef.current[i] = text
@@ -129,6 +154,21 @@ export function useQueue() {
     [manager, syncQueue]
   )
 
+  // Requeue into the session the prompt came from, for callers whose write can
+  // resolve after a session switch. The display is only repainted when that
+  // session is still on screen — syncing unconditionally would render another
+  // session's queue under the current session's composer.
+  const enqueueToSession = useCallback(
+    (sessionId: string, text: string, opts: { front?: boolean } = {}) => {
+      manager.enqueueTo(sessionId, text, opts)
+
+      if (manager.isActive(sessionId)) {
+        syncQueue()
+      }
+    },
+    [manager, syncQueue]
+  )
+
   const dequeue = useCallback(() => {
     const head = manager.dequeue()
     syncQueue()
@@ -160,6 +200,7 @@ export function useQueue() {
   return {
     dequeue,
     enqueue,
+    enqueueToSession,
     queueEditIdx,
     queueEditRef,
     queueRef,
