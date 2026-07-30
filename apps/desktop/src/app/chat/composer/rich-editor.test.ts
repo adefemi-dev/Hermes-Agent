@@ -227,6 +227,16 @@ describe('handleNumberedListKey', () => {
     editor.remove()
   })
 
+  it('removes only the list marker when a following line already has a separator', () => {
+    const editor = editorWithCaret('1. first\\n2. \\nnext')
+
+    expect(handleNumberedListKey(editor, 'Enter')).toBe(true)
+    expect(composerPlainText(editor)).toBe('1. first\\n\\nnext')
+    expect(caretOffsetInEditor(editor)).toBe('1. first\\n\\n'.length)
+
+    editor.remove()
+  })
+
   it('clears a blank marker with Backspace', () => {
     const editor = editorWithCaret('1. first\n2. ')
 
