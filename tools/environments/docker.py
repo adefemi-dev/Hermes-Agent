@@ -21,6 +21,7 @@ from tools.environments.base import BaseEnvironment, _popen_bash
 from tools.environments.local import (
     _HERMES_PROVIDER_ENV_BLOCKLIST,
     _is_hermes_internal_secret,
+    build_subprocess_env,
 )
 
 logger = logging.getLogger(__name__)
@@ -1491,12 +1492,24 @@ class DockerEnvironment(BaseEnvironment):
         }
         forward_keys = explicit_forward_keys | (_implicit_forward - _HERMES_PROVIDER_ENV_BLOCKLIST)
         hermes_env = _load_hermes_env_vars() if forward_keys else {}
+        forwarded_env: dict[str, str] = {}
         for key in sorted(forward_keys):
             value = os.getenv(key)
             if not value:
                 value = hermes_env.get(key)
             if value:
-                exec_env[key] = value
+                forwarded_env[key] = value
+
+        # Resolve the explicitly forwarded subset through the shared child-env
+        # factory. The active profile scope wins over the launch environment,
+        # but no other value from the profile's .env is eligible for projection.
+        forwarded_env = build_subprocess_env(
+            base=forwarded_env,
+            scrub_secrets=False,
+            inherit_profile_home=False,
+            profile_secret_names=forward_keys,
+        )
+        exec_env.update({key: value for key, value in forwarded_env.items() if value})
 
         args = []
         for key in sorted(exec_env):
