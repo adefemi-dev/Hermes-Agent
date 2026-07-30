@@ -828,3 +828,241 @@ class TestWeixinVoiceGatewayHandoff:
             "the wrong transcript instead of re-transcribing (#27300)."
         )
 
+
+class TestSendFileStaleDetection:
+    """_send_file raises RuntimeError on stale session / expired error codes."""
+
+    @staticmethod
+    def _make_adapter_for_send_file():
+        adapter = _make_adapter()
+        adapter._send_session = AsyncMock()
+        adapter._token = "test-token"
+        adapter._base_url = "https://weixin.example.com"
+        adapter._cdn_base_url = "https://cdn.example.com/c2c"
+        adapter._token_store.get = lambda account_id, chat_id: None
+        adapter._alert_script = None
+        return adapter
+
+    def test_send_file_raises_on_rate_limit_ret_minus_2(self, tmp_path):
+        """ret=-2 with errmsg='unknown error' raises RuntimeError via _raise_on_send_error."""
+        from unittest.mock import patch, AsyncMock as _AsyncMock
+
+        image_path = tmp_path / "img.png"
+        image_path.write_bytes(b"fake")
+
+        adapter = self._make_adapter_for_send_file()
+
+        with patch("gateway.platforms.weixin._get_upload_url", new=_AsyncMock(return_value={"upload_full_url": "https://upload.example.com"})), \
+             patch("gateway.platforms.weixin._upload_ciphertext", new=_AsyncMock(return_value="enc")), \
+             patch("gateway.platforms.weixin._api_post", new=_AsyncMock(return_value={"ret": -2, "errmsg": "unknown error"})):
+            with pytest.raises(RuntimeError, match="ret=-2"):
+                asyncio.run(adapter._send_file("wxid_test", str(image_path), ""))
+
+    def test_send_file_raises_on_errcode_minus_14(self, tmp_path):
+        """errcode=-14 raises RuntimeError for session expiry."""
+        from unittest.mock import patch, AsyncMock as _AsyncMock
+
+        image_path = tmp_path / "img.png"
+        image_path.write_bytes(b"fake")
+
+        adapter = self._make_adapter_for_send_file()
+
+        with patch("gateway.platforms.weixin._get_upload_url", new=_AsyncMock(return_value={"upload_full_url": "https://upload.example.com"})), \
+             patch("gateway.platforms.weixin._upload_ciphertext", new=_AsyncMock(return_value="enc")), \
+             patch("gateway.platforms.weixin._api_post", new=_AsyncMock(return_value={"errcode": -14, "errmsg": "session expired"})):
+            with pytest.raises(RuntimeError, match="errcode=-14"):
+                asyncio.run(adapter._send_file("wxid_test", str(image_path), ""))
+
+    def test_send_file_raises_on_dead_session_ret_minus_3(self, tmp_path):
+        """ret=-3 raises RuntimeError for dead session."""
+        from unittest.mock import patch, AsyncMock as _AsyncMock
+
+        image_path = tmp_path / "img.png"
+        image_path.write_bytes(b"fake")
+
+        adapter = self._make_adapter_for_send_file()
+
+        with patch("gateway.platforms.weixin._get_upload_url", new=_AsyncMock(return_value={"upload_full_url": "https://upload.example.com"})), \
+             patch("gateway.platforms.weixin._upload_ciphertext", new=_AsyncMock(return_value="enc")), \
+             patch("gateway.platforms.weixin._api_post", new=_AsyncMock(return_value={"ret": -3, "errmsg": "dead"})):
+            with pytest.raises(RuntimeError, match="ret=-3"):
+                asyncio.run(adapter._send_file("wxid_test", str(image_path), ""))
+
+    def test_send_file_caption_path_raises_on_stale_session(self, tmp_path):
+        """Caption send via _send_message is checked by _raise_on_send_error."""
+        from unittest.mock import patch, AsyncMock as _AsyncMock
+
+        image_path = tmp_path / "img.png"
+        image_path.write_bytes(b"fake")
+
+        adapter = self._make_adapter_for_send_file()
+
+        with patch("gateway.platforms.weixin._get_upload_url", new=_AsyncMock(return_value={"upload_full_url": "https://upload.example.com"})), \
+             patch("gateway.platforms.weixin._upload_ciphertext", new=_AsyncMock(return_value="enc")), \
+             patch("gateway.platforms.weixin._api_post", new=_AsyncMock(return_value={"ret": 0})), \
+             patch("gateway.platforms.weixin._send_message", new=_AsyncMock(return_value={"ret": -2, "errmsg": "unknown error"})):
+            with pytest.raises(RuntimeError, match="ret=-2"):
+                asyncio.run(adapter._send_file("wxid_test", str(image_path), "caption text"))
+
+
+class TestDeadSessionPollLoop:
+    """DEAD_SESSION_RET (-3) stops the poll loop."""
+
+    @pytest.mark.asyncio
+    async def test_dead_session_sets_running_false(self):
+        """When getUpdates returns ret=-3, _poll_loop exits and _running is False."""
+        from unittest.mock import AsyncMock, patch
+
+        adapter = _make_adapter()
+        adapter._running = True
+        adapter._hermes_home = "/tmp/test_hermes"
+        adapter._account_id = "test_account"
+        adapter._alert_script = None
+        adapter._poll_session = AsyncMock()
+        adapter._token = "test-token"
+        adapter._base_url = "https://weixin.example.com"
+
+        with patch("gateway.platforms.weixin._load_sync_buf", return_value=""), \
+             patch("gateway.platforms.weixin._save_sync_buf"), \
+             patch("gateway.platforms.weixin._get_updates", new_callable=AsyncMock, return_value={"ret": -3, "errmsg": "dead"}):
+            await adapter._poll_loop()
+
+        assert adapter._running is False, "poll loop should set _running=False on dead session"
+
+    @pytest.mark.asyncio
+    async def test_stale_session_clears_sync_buffer(self):
+        """When getUpdates returns stale session, sync buffer is cleared and saved."""
+        from unittest.mock import AsyncMock, patch, call
+
+        adapter = _make_adapter()
+        adapter._running = True
+        adapter._hermes_home = "/tmp/test_hermes"
+        adapter._account_id = "test_account"
+        adapter._alert_script = None
+        adapter._poll_session = AsyncMock()
+        adapter._token = "test-token"
+        adapter._base_url = "https://weixin.example.com"
+
+        call_count = 0
+
+        async def mock_get_updates(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                # First call: stale session
+                return {"ret": -2, "errmsg": "unknown error"}
+            else:
+                # Second call: stop the loop
+                adapter._running = False
+                return {"ret": 0}
+
+        with patch("gateway.platforms.weixin._load_sync_buf", return_value="old_buf"), \
+             patch("gateway.platforms.weixin._save_sync_buf") as mock_save, \
+             patch("gateway.platforms.weixin._get_updates", side_effect=mock_get_updates), \
+             patch("gateway.platforms.weixin.asyncio.sleep", new_callable=AsyncMock):
+            await adapter._poll_loop()
+
+        # Verify sync buffer was cleared (saved with empty string)
+        mock_save.assert_called_with(adapter._hermes_home, adapter._account_id, "")
+
+
+class TestRaiseOnSendError:
+    """_raise_on_send_error handles various API response shapes."""
+
+    @pytest.mark.asyncio
+    async def test_none_result_does_not_raise(self):
+        """Non-dict result (None) is silently ignored."""
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        await adapter._raise_on_send_error(None, "test")
+
+    @pytest.mark.asyncio
+    async def test_empty_dict_does_not_raise(self):
+        """Empty dict (no ret/errcode) is treated as success."""
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        await adapter._raise_on_send_error({}, "test")
+
+    @pytest.mark.asyncio
+    async def test_list_result_does_not_raise(self):
+        """Non-dict result (list) is silently ignored."""
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        await adapter._raise_on_send_error([1, 2, 3], "test")
+
+    @pytest.mark.asyncio
+    async def test_zero_ret_does_not_raise(self):
+        """ret=0 indicates success."""
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        await adapter._raise_on_send_error({"ret": 0}, "test")
+
+    @pytest.mark.asyncio
+    async def test_nonzero_ret_raises(self):
+        """Non-zero ret raises RuntimeError."""
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        with pytest.raises(RuntimeError, match="ret=1"):
+            await adapter._raise_on_send_error({"ret": 1, "errmsg": "fail"}, "test")
+
+    @pytest.mark.asyncio
+    async def test_stale_session_fires_alert(self):
+        """ret=-2 with 'unknown error' fires ilink_session_expired alert."""
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        adapter._fire_alert = AsyncMock()
+        with pytest.raises(RuntimeError):
+            await adapter._raise_on_send_error({"ret": -2, "errmsg": "unknown error"}, "test")
+        adapter._fire_alert.assert_awaited_once_with("ilink_session_expired", "ret=-2 errcode=None")
+
+    @pytest.mark.asyncio
+    async def test_dead_session_fires_dead_alert(self):
+        """ret=-3 fires ilink_session_dead alert."""
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        fired = []
+        adapter._fire_alert = AsyncMock()
+        with pytest.raises(RuntimeError, match="ret=-3"):
+            await adapter._raise_on_send_error({"ret": -3, "errmsg": "dead"}, "test")
+        adapter._fire_alert.assert_awaited_once_with("ilink_session_dead", "ret=-3")
+
+
+class TestFireAlert:
+    """_fire_alert runs the configured alert script."""
+
+    @pytest.mark.asyncio
+    async def test_fire_alert_calls_script(self, tmp_path):
+        out_file = tmp_path / "alert_args"
+        script = tmp_path / "alert.sh"
+        script.write_text(f"#!/bin/sh\necho \"$@\" > {out_file}\n")
+        script.chmod(0o755)
+
+        adapter = _make_adapter()
+        adapter._alert_script = str(script)
+
+        await adapter._fire_alert("test_event", "detail=1")
+
+        # Poll for file creation with timeout instead of fixed sleep
+        for _ in range(50):
+            if out_file.exists():
+                break
+            await asyncio.sleep(0.05)
+        assert out_file.exists(), "alert script did not create output file within timeout"
+        content = out_file.read_text().strip()
+        assert "test_event" in content
+        assert "detail=1" in content
+
+    @pytest.mark.asyncio
+    async def test_fire_alert_noop_when_script_unset(self):
+        adapter = _make_adapter()
+        adapter._alert_script = None
+        # Should not raise
+        await adapter._fire_alert("test_event")
+
+    @pytest.mark.asyncio
+    async def test_fire_alert_noop_when_script_missing(self):
+        adapter = _make_adapter()
+        adapter._alert_script = "/nonexistent/alert.sh"
+        # Should not raise
+        await adapter._fire_alert("test_event")
+

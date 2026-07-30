@@ -94,6 +94,7 @@ RETRY_DELAY_SECONDS = 2
 BACKOFF_DELAY_SECONDS = 30
 SESSION_EXPIRED_ERRCODE = -14
 RATE_LIMIT_ERRCODE = -2  # iLink frequency limit — backoff and retry
+DEAD_SESSION_RET = -3  # iLink session permanently dead (not recoverable by retry)
 MESSAGE_DEDUP_TTL_SECONDS = 300
 
 
@@ -1248,6 +1249,13 @@ class WeixinAdapter(BasePlatformAdapter):
                 self._token = str(persisted.get("token") or "").strip()
                 self._base_url = str(persisted.get("base_url") or self._base_url).strip().rstrip("/")
 
+        # Alert script for session-expired notifications (config.yaml extra).
+        # Silently disabled when path is missing or unreadable.
+        self._alert_script: Optional[str] = None
+        raw_alert = str(extra.get("alert_script") or "").strip()
+        if raw_alert and os.path.isfile(raw_alert) and os.access(raw_alert, os.R_OK | os.X_OK):
+            self._alert_script = raw_alert
+
     def _coerce_float_extra(self, key: str, default: float) -> float:
         """Read a float from ``config.extra``, guarding against bad/non-finite values.
 
@@ -1276,6 +1284,68 @@ class WeixinAdapter(BasePlatformAdapter):
         if isinstance(value, (list, tuple, set)):
             return [str(item).strip() for item in value if str(item).strip()]
         return [str(value).strip()] if str(value).strip() else []
+
+    async def _raise_on_send_error(self, result: Any, context: str = "") -> None:
+        """Check iLink API result for stale/dead session or other errors.
+
+        Raises RuntimeError on non-zero ret/errcode. Fires alert for
+        stale/dead session errors. Called from _send_file for both the
+        caption and media send paths.
+        """
+        ret = result.get("ret") if isinstance(result, dict) else None
+        errcode = result.get("errcode") if isinstance(result, dict) else None
+        if (ret is not None and ret != 0) or (errcode is not None and errcode != 0):
+            is_dead = ret == DEAD_SESSION_RET
+            is_stale = (
+                ret == SESSION_EXPIRED_ERRCODE
+                or errcode == SESSION_EXPIRED_ERRCODE
+                or _is_stale_session_ret(ret, errcode, result.get("errmsg") if isinstance(result, dict) else None)
+            )
+            if is_dead:
+                logger.error("[%s] session dead in %s ret=%s", self.name, context, ret)
+                await self._fire_alert("ilink_session_dead", f"ret={ret}")
+            elif is_stale:
+                logger.error("[%s] session expired in %s ret=%s errcode=%s", self.name, context, ret, errcode)
+                await self._fire_alert("ilink_session_expired", f"ret={ret} errcode={errcode}")
+            errmsg = result.get("errmsg") or "unknown error"
+            raise RuntimeError(
+                f"iLink {context} error: ret={ret} errcode={errcode} errmsg={errmsg}"
+            )
+
+    async def _fire_alert(self, event: str, detail: str = "") -> None:
+        """Fire the configured alert script for session-expired events.
+
+        Runs asynchronously so the caller is never blocked. Failures are
+        logged at WARNING and silently swallowed; alerting is best-effort.
+
+        Script args: <severity> <event_name> <exit_code> [detail]
+        severity=1 (warning), exit_code=0 (informational).
+        """
+        if not self._alert_script:
+            return
+        cmd = [self._alert_script, "1", event, "0"]
+        if detail:
+            cmd.append(detail)
+        logger.info("[%s] firing alert: %s %s", self.name, self._alert_script, event)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                close_fds=True,
+            )
+            # Background wait to reap zombie with timeout; does not block caller.
+            async def _reap():
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    logger.warning("[%s] alert script timed out after 30s, killing", self.name)
+                    proc.kill()
+                except Exception as exc:
+                    logger.warning("[%s] alert reap error: %s", self.name, exc)
+            asyncio.create_task(_reap())
+        except Exception as exc:
+            logger.warning("[%s] failed to fire alert %s: %s", self.name, event, exc)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_weixin_requirements():
@@ -1372,9 +1442,22 @@ class WeixinAdapter(BasePlatformAdapter):
                 ret = response.get("ret", 0)
                 errcode = response.get("errcode", 0)
                 if ret not in {0, None} or errcode not in {0, None}:
+                    if ret == DEAD_SESSION_RET:
+                        # Permanently dead session; stop polling entirely.
+                        # Only a QR re-scan can recover this account.
+                        # Set flag and break; don't call disconnect() here
+                        # because it would cancel this very task.
+                        logger.critical("[%s] Session permanently dead (ret=%s); stopping poll loop. Re-scan QR to recover.", self.name, ret)
+                        await self._fire_alert("ilink_session_dead", f"ret={ret}")
+                        self._running = False
+                        break
                     if (ret == SESSION_EXPIRED_ERRCODE or errcode == SESSION_EXPIRED_ERRCODE
                             or _is_stale_session_ret(ret, errcode, response.get("errmsg"))):
-                        logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
+                        logger.error("[%s] Session expired (ret=%s errcode=%s); pausing for 10 minutes", self.name, ret, errcode)
+                        await self._fire_alert("ilink_session_expired", f"ret={ret} errcode={errcode}")
+                        # Clear sync buffer on stale session to prevent stuck get_updates_buf
+                        sync_buf = ""
+                        _save_sync_buf(self._hermes_home, self._account_id, sync_buf)
                         await asyncio.sleep(600)
                         consecutive_failures = 0
                         continue
@@ -1790,13 +1873,21 @@ class WeixinAdapter(BasePlatformAdapter):
                 if resp and isinstance(resp, dict):
                     ret = resp.get("ret")
                     errcode = resp.get("errcode")
-                    if (ret is not None and ret not in {0,}) or (errcode is not None and errcode not in {0,}):
+                    if (ret is not None and ret != 0) or (errcode is not None and errcode != 0):
+                        # Dead session: no retry possible, alert and raise immediately
+                        if ret == DEAD_SESSION_RET:
+                            await self._fire_alert("ilink_session_dead", f"ret={ret}")
+                            raise RuntimeError(
+                                f"iLink session permanently dead: ret={ret}"
+                            )
                         is_session_expired = (
                             ret == SESSION_EXPIRED_ERRCODE
                             or errcode == SESSION_EXPIRED_ERRCODE
                             or _is_stale_session_ret(ret, errcode, resp.get("errmsg"))
                         )
-                        # Session expired — strip token and retry once
+                        # Session expired: strip token and retry once.
+                        # Alert fires at most once per send: retried_without_token
+                        # prevents re-entry on subsequent retry iterations.
                         if is_session_expired and not retried_without_token and context_token:
                             retried_without_token = True
                             context_token = None
@@ -1806,6 +1897,10 @@ class WeixinAdapter(BasePlatformAdapter):
                             logger.warning(
                                 "[%s] session expired for %s; retrying without context_token",
                                 self.name, _safe_id(chat_id),
+                            )
+                            await self._fire_alert(
+                                "ilink_session_expired",
+                                f"ret={ret} errcode={errcode}",
                             )
                             continue
                         # Rate limit (-2) — backoff and retry
@@ -2190,7 +2285,7 @@ class WeixinAdapter(BasePlatformAdapter):
         last_message_id = None
         if caption:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-            await _send_message(
+            caption_result = await _send_message(
                 self._send_session,
                 base_url=self._base_url,
                 token=self._token,
@@ -2199,9 +2294,10 @@ class WeixinAdapter(BasePlatformAdapter):
                 context_token=context_token,
                 client_id=last_message_id,
             )
+            await self._raise_on_send_error(caption_result, "send_file/caption")
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-        await _api_post(
+        result = await _api_post(
             self._send_session,
             base_url=self._base_url,
             endpoint=EP_SEND_MESSAGE,
@@ -2219,6 +2315,7 @@ class WeixinAdapter(BasePlatformAdapter):
             token=self._token,
             timeout_ms=API_TIMEOUT_MS,
         )
+        await self._raise_on_send_error(result, "send_file/media")
         return last_message_id
 
     def _outbound_media_builder(self, path: str, force_file_attachment: bool = False):
