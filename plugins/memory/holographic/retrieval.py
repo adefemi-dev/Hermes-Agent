@@ -7,6 +7,8 @@ Jaccard similarity reranking and trust-weighted scoring.
 from __future__ import annotations
 
 import math
+import re
+import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -18,6 +20,11 @@ try:
 except ImportError:
     import holographic as hrr  # type: ignore[no-redef]
 
+logger = logging.getLogger(__name__)
+
+# Re-export from the shared holographic module so store.py can also use it.
+_safe_vec = hrr.safe_vec
+
 
 class FactRetriever:
     """Multi-strategy fact retrieval with trust-weighted scoring."""
@@ -26,14 +33,30 @@ class FactRetriever:
         self,
         store: MemoryStore,
         temporal_decay_half_life: int = 0,  # days, 0 = disabled
-        fts_weight: float = 0.4,
-        jaccard_weight: float = 0.3,
-        hrr_weight: float = 0.3,
+        fts_weight: float = 0.35,
+        jaccard_weight: float = 0.25,
+        hrr_weight: float = 0.25,
+        onnx_weight: float = 0.15,
+        retrieval_weight: float = 0.10,  # boost for frequently-retrieved facts
         hrr_dim: int = 1024,
     ):
         self.store = store
         self.half_life = temporal_decay_half_life
         self.hrr_dim = hrr_dim
+
+        # Lazy-load ONNX embedder for semantic similarity
+        self._onnx = None
+        self._onnx_available = False
+        if onnx_weight > 0:
+            try:
+                try:
+                    from .onnx_embed import OnnxEmbedder
+                except ImportError:
+                    from onnx_embed import OnnxEmbedder
+                self._onnx = OnnxEmbedder()
+                self._onnx_available = self._onnx.available
+            except Exception:
+                onnx_weight = 0.0
 
         # Auto-redistribute weights if numpy unavailable
         if hrr_weight > 0 and not hrr._HAS_NUMPY:
@@ -44,6 +67,80 @@ class FactRetriever:
         self.fts_weight = fts_weight
         self.jaccard_weight = jaccard_weight
         self.hrr_weight = hrr_weight
+        self.onnx_weight = onnx_weight
+        self.retrieval_weight = retrieval_weight
+
+        # Track dimension mismatches for migration guidance.
+        self._mismatch_count: int = 0
+        self._mismatch_warned: bool = False
+
+    def _increment_retrieval_count(self, results: list[dict]) -> None:
+        """Increment retrieval_count for facts returned by any retrieval path.
+
+        Called by search/probe/reason/related/contradict before returning results.
+        This tracks how often a fact was actually USED, so frequently-accessed
+        facts earn higher retrieval priority over time.
+        """
+        if not results:
+            return
+        try:
+            ids = [r["fact_id"] for r in results if r.get("fact_id")]
+            if not ids:
+                return
+            placeholders = ",".join("?" * len(ids))
+            self.store._conn.execute(
+                f"UPDATE facts SET retrieval_count = retrieval_count + 1 "
+                f"WHERE fact_id IN ({placeholders})",
+                ids,
+            )
+            self.store._conn.commit()
+        except Exception:
+            pass
+
+    def _apply_retrieval_boost(self, fact: dict) -> None:
+        """Apply retrieval_count boost to a fact's score in-place.
+
+        Boost = retrieval_weight * min(retrieval_count / 50, 1.0)
+        A fact retrieved 50+ times gets the full retrieval_weight multiplier.
+        """
+        if self.retrieval_weight <= 0:
+            return
+        rc = fact.get("retrieval_count", 0) or 0
+        if rc <= 0:
+            return
+        boost = 1.0 + self.retrieval_weight * min(rc / 50.0, 1.0)
+        fact["score"] = fact.get("score", 1.0) * boost
+
+    def _finalize_results(self, scored: list[dict], limit: int) -> list[dict]:
+        """Post-process: sort, slice, increment retrieval_count, apply boost.
+
+        Called by probe/related/reason/contradict before returning results.
+        """
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        results = scored[:limit]
+        self._increment_retrieval_count(results)
+        for fact in results:
+            self._apply_retrieval_boost(fact)
+        return results
+
+    def _skip_dim_mismatch(self):
+        """Increment the mismatch counter and log a one-time warning.
+
+        Call this whenever ``_safe_vec`` returns ``None`` so the operator
+        knows their search results are degraded and can run
+        ``rebuild_all_vectors()`` to migrate.
+        """
+        self._mismatch_count += 1
+        if not self._mismatch_warned:
+            self._mismatch_warned = True
+            logger.warning(
+                "Holographic dimension mismatch detected — one or more stored "
+                "facts were encoded with a different hrr_dim and are being "
+                "skipped during retrieval (%d skipped so far). "
+                "Run MemoryStore.rebuild_all_vectors() to migrate all facts "
+                "to the current hrr_dim and restore full search coverage.",
+                self._mismatch_count,
+            )
 
     def search(
         self,
@@ -65,12 +162,47 @@ class FactRetriever:
         # Stage 1: Get FTS5 candidates (more than limit for reranking headroom)
         candidates = self._fts_candidates(query, category, min_trust, limit * 3)
 
+        # Stage 2: Rerank with Jaccard + ONNX + HRR + trust + optional decay
+        query_tokens = self._tokenize(query)
+        scored = []
+
+        # Pre-compute ONNX query embedding if available
+        query_onnx_vec = None
+        if self.onnx_weight > 0 and self._onnx_available:
+            try:
+                query_onnx_vec = self._onnx.embed(query)
+            except Exception:
+                pass
+
+        # ─── FTS5 fallback: ONNX semantic retrieval ───
+        # FTS5 uses Unicode tokenizer → no CJK word segmentation → Chinese
+        # queries routinely return zero candidates. When FTS5 produces nothing,
+        # ONNX (bge-small-zh-v1.5) takes over as the PRIMARY retrieval path
+        # instead of being relegated to a 0.15 weighting pass that never fires.
+        onnx_fallback = False
+        if not candidates:
+            if query_onnx_vec is not None:
+                candidates = self._onnx_candidates(query_onnx_vec, category, min_trust, limit * 3)
+                onnx_fallback = True
+            if not candidates:
+                # Last resort: brute-force Jaccard scan against all facts
+                candidates = self._brute_force_candidates(query_tokens, category, min_trust, limit * 3)
+
         if not candidates:
             return []
 
-        # Stage 2: Rerank with Jaccard + trust + optional decay
-        query_tokens = self._tokenize(query)
-        scored = []
+        # When ONNX is the primary path (FTS5 empty), skip the mixed scoring.
+        # Jaccard and HRR add zero signal for Chinese queries (no token overlap,
+        # HRR vectors unreliable), and the FTS5 weight is irrelevant. ONNX
+        # candidates are already ranked by cosine similarity with mild trust boost.
+        if onnx_fallback:
+            for fact in candidates:
+                fact.pop("hrr_vector", None)
+            results = candidates[:limit]
+            self._increment_retrieval_count(results)
+            for fact in results:
+                self._apply_retrieval_boost(fact)
+            return results
 
         for fact in candidates:
             content_tokens = self._tokenize(fact["content"])
@@ -82,16 +214,32 @@ class FactRetriever:
 
             # HRR similarity
             if self.hrr_weight > 0 and fact.get("hrr_vector"):
-                fact_vec = hrr.bytes_to_phases(fact["hrr_vector"])
-                query_vec = hrr.encode_text(query, self.hrr_dim)
-                hrr_sim = (hrr.similarity(query_vec, fact_vec) + 1.0) / 2.0  # shift to [0,1]
+                fact_vec = _safe_vec(fact["hrr_vector"], self.hrr_dim)
+                if fact_vec is not None:
+                    query_vec = hrr.encode_text(query, self.hrr_dim)
+                    hrr_sim = (hrr.similarity(query_vec, fact_vec) + 1.0) / 2.0  # shift to [0,1]
+                else:
+                    hrr_sim = 0.5  # dimension mismatch — treat as neutral
+                    self._skip_dim_mismatch()
             else:
                 hrr_sim = 0.5  # neutral
 
-            # Combine FTS5 + Jaccard + HRR
+            # ONNX semantic similarity (bge-small-zh-v1.5, Chinese-optimized)
+            onnx_sim = 0.5  # neutral default
+            if self.onnx_weight > 0 and query_onnx_vec is not None and fact.get("onnx_vector"):
+                try:
+                    import numpy as np
+                    fact_onnx = np.frombuffer(fact["onnx_vector"], dtype=np.float32)
+                    onnx_sim = float(np.dot(query_onnx_vec, fact_onnx))
+                    onnx_sim = (onnx_sim + 1.0) / 2.0  # shift to [0,1]
+                except Exception:
+                    pass
+
+            # Combine FTS5 + Jaccard + HRR + ONNX
             relevance = (self.fts_weight * fts_score
                         + self.jaccard_weight * jaccard
-                        + self.hrr_weight * hrr_sim)
+                        + self.hrr_weight * hrr_sim
+                        + self.onnx_weight * onnx_sim)
 
             # Trust weighting
             score = relevance * fact["trust_score"]
@@ -109,6 +257,12 @@ class FactRetriever:
         # Strip raw HRR bytes — callers expect JSON-serializable dicts
         for fact in results:
             fact.pop("hrr_vector", None)
+
+        self._increment_retrieval_count(results)
+        # Apply retrieval_count boost (frequently-used facts rank higher)
+        for fact in results:
+            self._apply_retrieval_boost(fact)
+
         return results
 
     def probe(
@@ -144,7 +298,10 @@ class FactRetriever:
                 (bank_name,),
             ).fetchone()
             if bank_row:
-                bank_vec = hrr.bytes_to_phases(bank_row["vector"])
+                bank_vec = _safe_vec(bank_row["vector"], self.hrr_dim)
+                if bank_vec is None:
+                    self._skip_dim_mismatch()
+                    return []  # dimension mismatch — cannot compute
                 extracted = hrr.unbind(bank_vec, probe_key)
                 # Use extracted signal to score individual facts
                 return self._score_facts_by_vector(
@@ -176,7 +333,10 @@ class FactRetriever:
         scored = []
         for row in rows:
             fact = dict(row)
-            fact_vec = hrr.bytes_to_phases(fact.pop("hrr_vector"))
+            fact_vec = _safe_vec(fact.pop("hrr_vector"), self.hrr_dim)
+            if fact_vec is None:
+                self._skip_dim_mismatch()
+                continue  # dimension mismatch
             # Unbind probe key from fact to see if entity is structurally present
             residual = hrr.unbind(fact_vec, probe_key)
             # Compare residual against content signal
@@ -187,7 +347,7 @@ class FactRetriever:
             scored.append(fact)
 
         scored.sort(key=lambda x: x["score"], reverse=True)
-        return scored[:limit]
+        return self._finalize_results(scored, limit)
 
     def related(
         self,
@@ -237,7 +397,10 @@ class FactRetriever:
         scored = []
         for row in rows:
             fact = dict(row)
-            fact_vec = hrr.bytes_to_phases(fact.pop("hrr_vector"))
+            fact_vec = _safe_vec(fact.pop("hrr_vector"), self.hrr_dim)
+            if fact_vec is None:
+                self._skip_dim_mismatch()
+                continue  # dimension mismatch
 
             # Check structural similarity: unbind entity from fact
             residual = hrr.unbind(fact_vec, entity_vec)
@@ -255,7 +418,7 @@ class FactRetriever:
             scored.append(fact)
 
         scored.sort(key=lambda x: x["score"], reverse=True)
-        return scored[:limit]
+        return self._finalize_results(scored, limit)
 
     def reason(
         self,
@@ -320,7 +483,10 @@ class FactRetriever:
         scored = []
         for row in rows:
             fact = dict(row)
-            fact_vec = hrr.bytes_to_phases(fact.pop("hrr_vector"))
+            fact_vec = _safe_vec(fact.pop("hrr_vector"), self.hrr_dim)
+            if fact_vec is None:
+                self._skip_dim_mismatch()
+                continue  # dimension mismatch
 
             entity_scores = []
             for probe_key in entity_residuals:
@@ -333,7 +499,7 @@ class FactRetriever:
             scored.append(fact)
 
         scored.sort(key=lambda x: x["score"], reverse=True)
-        return scored[:limit]
+        return self._finalize_results(scored, limit)
 
     def contradict(
         self,
@@ -417,8 +583,11 @@ class FactRetriever:
                     continue  # Not enough entity overlap to be contradictory
 
                 # Content similarity via HRR vectors
-                v1 = hrr.bytes_to_phases(f1["hrr_vector"])
-                v2 = hrr.bytes_to_phases(f2["hrr_vector"])
+                v1 = _safe_vec(f1["hrr_vector"], self.hrr_dim)
+                v2 = _safe_vec(f2["hrr_vector"], self.hrr_dim)
+                if v1 is None or v2 is None:
+                    self._skip_dim_mismatch()
+                    continue  # dimension mismatch
                 content_sim = hrr.similarity(v1, v2)
 
                 # High entity overlap + low content similarity = potential contradiction
@@ -439,7 +608,25 @@ class FactRetriever:
                     })
 
         contradictions.sort(key=lambda x: x["contradiction_score"], reverse=True)
-        return contradictions[:limit]
+        results = contradictions[:limit]
+        # Increment retrieval_count for both facts in each contradictory pair
+        for pair in results:
+            for key in ("fact_a", "fact_b"):
+                fid = pair.get(key, {}).get("fact_id")
+                if fid:
+                    try:
+                        self.store._conn.execute(
+                            "UPDATE facts SET retrieval_count = retrieval_count + 1 WHERE fact_id = ?",
+                            (fid,),
+                        )
+                    except Exception:
+                        pass
+        if results:
+            try:
+                self.store._conn.commit()
+            except Exception:
+                pass
+        return results
 
     def _score_facts_by_vector(
         self,
@@ -470,7 +657,10 @@ class FactRetriever:
         scored = []
         for row in rows:
             fact = dict(row)
-            fact_vec = hrr.bytes_to_phases(fact.pop("hrr_vector"))
+            fact_vec = _safe_vec(fact.pop("hrr_vector"), self.hrr_dim)
+            if fact_vec is None:
+                self._skip_dim_mismatch()
+                continue  # dimension mismatch
             sim = hrr.similarity(target_vec, fact_vec)
             fact["score"] = (sim + 1.0) / 2.0 * fact["trust_score"]
             scored.append(fact)
@@ -545,21 +735,190 @@ class FactRetriever:
 
         return results
 
+    def _onnx_candidates(
+        self,
+        query_onnx_vec: "np.ndarray",
+        category: str | None,
+        min_trust: float,
+        limit: int,
+    ) -> list[dict]:
+        """ONNX semantic retrieval — primary fallback when FTS5 returns empty.
+
+        Cosine-similarity ranks ALL facts with onnx_vector, returns top-N.
+        This is the path that makes Chinese queries actually work — bge-small-zh-v1.5
+        understands semantic similarity without needing CJK tokenization.
+        """
+        import numpy as np
+
+        conn = self.store._conn
+        where = "WHERE onnx_vector IS NOT NULL"
+        params: list = []
+        if category:
+            where += " AND category = ?"
+            params.append(category)
+        if min_trust > 0:
+            where += " AND trust_score >= ?"
+            params.append(min_trust)
+
+        rows = conn.execute(
+            f"SELECT fact_id, content, category, tags, trust_score, "
+            f"retrieval_count, helpful_count, created_at, updated_at, onnx_vector "
+            f"FROM facts {where}",
+            params,
+        ).fetchall()
+
+        if not rows:
+            return []
+
+        # Cosine similarity between query embedding and each fact's onnx_vector
+        scored = []
+        query_norm = np.linalg.norm(query_onnx_vec)
+        for row in rows:
+            fact = dict(row)
+            raw_vec = fact.get("onnx_vector")
+            if raw_vec is None:
+                continue
+            try:
+                fact_onnx = np.frombuffer(raw_vec, dtype=np.float32)
+                fact_norm = np.linalg.norm(fact_onnx)
+                if query_norm > 0 and fact_norm > 0:
+                    sim = float(np.dot(query_onnx_vec, fact_onnx) / (query_norm * fact_norm))
+                else:
+                    sim = 0.0
+            except Exception:
+                sim = 0.0
+            # Rank by semantic similarity; trust is a secondary boost (not a multiplier).
+            # "sim * trust" lets trust=0.7 facts with sim=0.28 outrank trust=0.5 facts
+            # with sim=0.51 — trust should not override semantic relevance.
+            shifted = (sim + 1.0) / 2.0  # cosine [-1,1] → [0,1]
+            score = shifted * (0.4 + 0.6 * fact["trust_score"])  # trust: mild 60% modifier
+            fact["score"] = score
+            fact["fts_rank"] = shifted  # for downstream mixed-scoring compatibility
+            scored.append(fact)
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        return scored[:limit]
+
+    def _brute_force_candidates(
+        self,
+        query_tokens: set[str],
+        category: str | None,
+        min_trust: float,
+        limit: int,
+    ) -> list[dict]:
+        """Last-resort Jaccard scan over all facts when both FTS5 and ONNX fail."""
+        conn = self.store._conn
+        where = "WHERE 1=1"
+        params: list = []
+        if category:
+            where += " AND category = ?"
+            params.append(category)
+        if min_trust > 0:
+            where += " AND trust_score >= ?"
+            params.append(min_trust)
+
+        rows = conn.execute(
+            f"SELECT fact_id, content, category, tags, trust_score, "
+            f"retrieval_count, helpful_count, created_at, updated_at "
+            f"FROM facts {where}",
+            params,
+        ).fetchall()
+
+        if not rows:
+            return []
+
+        scored = []
+        for row in rows:
+            fact = dict(row)
+            content_tokens = self._tokenize(fact["content"])
+            tag_tokens = self._tokenize(fact.get("tags", ""))
+            all_tokens = content_tokens | tag_tokens
+            jaccard = self._jaccard_similarity(query_tokens, all_tokens)
+            fact["score"] = jaccard * fact["trust_score"]
+            fact["fts_rank"] = jaccard
+            scored.append(fact)
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        return scored[:limit]
+
     @staticmethod
     def _tokenize(text: str) -> set[str]:
-        """Simple whitespace tokenization with lowercasing.
+        """Tokenize text into a set of indexable terms.
 
-        Strips common punctuation. No stemming/lemmatization (Phase 1).
+        English/ASCII: whitespace-split, lowercased, punctuation-stripped.
+        CJK (Chinese/Japanese/Korean): character 2-grams + standalone
+        alphanumeric substrings extracted from CJK runs.
+
+        This hybrid approach ensures both English keywords and Chinese
+        phrases are searchable with Jaccard overlap — without requiring
+        a segmenter or dictionary.
         """
         if not text:
             return set()
-        # Split on whitespace, lowercase, strip punctuation
-        tokens = set()
-        for word in text.lower().split():
+        tokens: set[str] = set()
+        # ── CJK 2-gram extraction ──
+        # Split into alternating runs: ASCII-or-digit spans vs CJK spans.
+        import re as _re
+        cjk = _re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]+")
+        prev_end = 0
+        for m in cjk.finditer(text):
+            # Emit ASCII tokens before this CJK span (whitespace-split)
+            ascii_span = text[prev_end : m.start()]
+            for word in ascii_span.lower().split():
+                cleaned = word.strip(".,;:!?\"'()[]{}#@<>")
+                if cleaned:
+                    tokens.add(cleaned)
+            # CJK run → character 2-grams
+            run = m.group()
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+            # Also add single characters for short matches
+            for ch in run:
+                tokens.add(ch)
+            prev_end = m.end()
+        # Remaining ASCII after last CJK run
+        for word in text[prev_end:].lower().split():
             cleaned = word.strip(".,;:!?\"'()[]{}#@<>")
             if cleaned:
                 tokens.add(cleaned)
         return tokens
+
+    # CJK ranges for FTS5 pre-tokenization — same ranges as _tokenize()
+    _CJK_RE = re.compile(
+        r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff"
+        r"\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]+"
+    )
+
+    @classmethod
+    def _cjk_to_fts5_bigrams(cls, text: str) -> str:
+        """Pre-tokenize CJK text for FTS5: insert spaces between 2-grams.
+
+        SQLite FTS5's ``unicode61`` tokenizer treats a continuous run of CJK
+        characters as ONE indivisible token — a query for a substring (e.g.
+        ``배포`` inside ``배포는``, or ``刚才`` inside ``小明刚才说了什么``)
+        never matches.  This helper inserts spaces between character 2-grams
+        so FTS5 indexes each bigram as an independent token and substring
+        queries succeed.
+
+        ASCII spans pass through unchanged.
+        """
+        if not text:
+            return text
+        prev_end = 0
+        parts: list[str] = []
+        for m in cls._CJK_RE.finditer(text):
+            if m.start() > prev_end:
+                parts.append(text[prev_end : m.start()])
+            run = m.group()
+            if len(run) >= 2:
+                bigrams = [run[i : i + 2] for i in range(len(run) - 1)]
+                parts.append(" ".join(bigrams))
+            else:
+                parts.append(run)
+            prev_end = m.end()
+        if prev_end < len(text):
+            parts.append(text[prev_end:])
+        return "".join(parts)
 
     # Stopwords dropped before FTS5 OR-expansion. Short English function
     # words that carry no retrieval signal and force false-negative AND
@@ -588,34 +947,52 @@ class FactRetriever:
 
         FTS5 treats a multi-word MATCH argument as AND-joined by default,
         which tanks recall on prose queries. This helper:
-          - tokenizes the query
-          - drops stopwords and short (<2 char) tokens
-          - strips FTS5 special characters from each token
-          - OR-joins the survivors
 
-        If nothing remains (pathological query), falls back to the raw
-        query so the caller sees zero results instead of a SQL error.
+          - Splits CJK runs into character 2-gram prefix tokens so they
+            match bigram-spaced FTS5 content (see _cjk_to_fts5_bigrams).
+          - For ASCII spans: tokenizes, drops stopwords and short tokens,
+            strips FTS5 special characters.
+          - OR-joins all tokens.
+
+        If nothing remains, falls back to the raw query so the caller sees
+        zero results instead of a SQL error.
         """
         if not query:
             return ""
-        # Strip FTS5 operator characters from EACH token to avoid
-        # accidentally creating a malformed query.
-        _FTS_SPECIAL = '"()*^:-+'
+        _FTS_SPECIAL = '\"()*^:-+'
         tokens: list[str] = []
-        for raw in query.lower().split():
-            cleaned = raw.strip(".,;:!?\"'()[]{}#@<>") .translate(
+
+        # Split into alternating CJK / non-CJK spans
+        prev_end = 0
+        for m in cls._CJK_RE.finditer(query):
+            # ASCII span before this CJK run
+            ascii_span = query[prev_end : m.start()]
+            for raw in ascii_span.lower().split():
+                cleaned = raw.strip(".,;:!?\"'()[]{}#@<>").translate(
+                    str.maketrans("", "", _FTS_SPECIAL)
+                )
+                if len(cleaned) >= 2 and cleaned not in cls._FTS_STOPWORDS:
+                    tokens.append(f'"{cleaned}"')
+            # CJK run → 2-gram prefix tokens
+            run = m.group()
+            if len(run) >= 2:
+                for i in range(len(run) - 1):
+                    bigram = run[i : i + 2]
+                    tokens.append(f'"{bigram}"')
+            elif len(run) == 1:
+                tokens.append(f'"{run}"')
+            prev_end = m.end()
+
+        # Trailing ASCII after last CJK run
+        for raw in query[prev_end:].lower().split():
+            cleaned = raw.strip(".,;:!?\"'()[]{}#@<>").translate(
                 str.maketrans("", "", _FTS_SPECIAL)
             )
-            if len(cleaned) < 2:
-                continue
-            if cleaned in cls._FTS_STOPWORDS:
-                continue
-            # FTS5 phrase-literal each token to ensure no special chars
-            # sneak through as operators.
-            tokens.append(f'"{cleaned}"')
+            if len(cleaned) >= 2 and cleaned not in cls._FTS_STOPWORDS:
+                tokens.append(f'"{cleaned}"')
+
         if not tokens:
-            # Fallback: raw query (likely returns 0, but never crashes)
-            return query
+            return query  # fallback, likely returns 0 but never crashes
         return " OR ".join(tokens)
 
     @staticmethod
