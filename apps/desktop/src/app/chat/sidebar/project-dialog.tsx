@@ -26,6 +26,7 @@ import {
   createProject,
   generateProjectIdea,
   pickProjectFolder,
+  pickProjectFolders,
   renameProject
 } from '@/store/projects'
 
@@ -89,17 +90,38 @@ export function ProjectDialog() {
 
   const pickFolder = async () => {
     try {
-      const dir = await pickProjectFolder()
-
-      if (!dir) {
-        return
-      }
-
       const projectId = state?.projectId
 
       if (mode === 'add-folder' && projectId) {
-        await runSubmit(() => addProjectFolder(projectId, dir))
+        // Use multi-select so the user can pick several folders in one shot.
+        const dirs = await pickProjectFolders()
 
+        if (!dirs.length) {
+          return
+        }
+
+        await runSubmit(async () => {
+          const failures: { dir: string; error: unknown }[] = []
+          for (const dir of dirs) {
+            try {
+              await addProjectFolder(projectId, dir)
+            } catch (err) {
+              failures.push({ dir, error: err })
+            }
+          }
+          if (failures.length > 0) {
+            failures.forEach(({ dir, error }) => {
+              notifyError(error, `Failed to add folder: ${dir}`)
+            })
+          }
+        })
+
+        return
+      }
+
+      const dir = await pickProjectFolder()
+
+      if (!dir) {
         return
       }
 
