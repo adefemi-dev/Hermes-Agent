@@ -4643,7 +4643,7 @@ class TestTopicAwareCompression:
         assert len(boundaries) == 3  # 2 topics detected
 
         # With a summary generator that raises, should still get a result
-        # (the default fallback returns messages unchanged)
+        # with a deterministic fallback entry for the failed topic (#62595).
         call_count = [0]
 
         def _fake_summary(messages, focus_topic=None, memory_context=""):
@@ -4660,3 +4660,6 @@ class TestTopicAwareCompression:
         assert call_count[0] == 2
         assert result is not None
         assert "Topic 2" in result
+        # Failed topic must have a deterministic fallback entry
+        assert "Topic 1" in result
+        assert "Topic summary unavailable" in result

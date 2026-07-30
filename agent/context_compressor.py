@@ -1988,6 +1988,12 @@ class ContextCompressor(ContextEngine):
             if topic_aware_max_chars is not None and topic_aware_max_chars > 0
             else None
         )
+        # Total assembled-summary token budget (converted to chars internally).
+        self.topic_aware_max_tokens: int | None = (
+            topic_aware_max_tokens
+            if topic_aware_max_tokens is not None and topic_aware_max_tokens > 0
+            else None
+        )
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
         # Output-token reservation: the provider carves max_tokens out of the
@@ -4905,14 +4911,22 @@ This compaction should PRIORITISE preserving all information related to the focu
             ts = msg.get("timestamp")
             if ts is not None and last_user_ts is not None:
                 try:
-                    # Support both datetime and ISO-format strings (common after
-                    # SQLite session restore).
-                    if isinstance(ts, str):
-                        from datetime import datetime as _dt
+                    # Support datetime, ISO-format strings (common after
+                    # SQLite session restore), AND numeric Unix timestamps
+                    # (hermes_state.py persists float timestamps for
+                    # cross-session resume — see hermes_state.py:5523-5530).
+                    from datetime import datetime as _dt, timezone as _tz
+                    if isinstance(ts, (int, float)):
+                        ts = _dt.fromtimestamp(ts, tz=_tz.utc)
+                    elif isinstance(ts, str):
                         try:
                             ts = _dt.fromisoformat(ts.replace("Z", "+00:00"))
                         except (ValueError, TypeError):
-                            ts = None
+                            # Last resort: try parsing as numeric string
+                            try:
+                                ts = _dt.fromtimestamp(float(ts), tz=_tz.utc)
+                            except (ValueError, TypeError, OverflowError):
+                                ts = None
                     if ts is None:
                         last_user_ts = ts  # Reset; unparseable string
                         continue
@@ -4948,6 +4962,7 @@ This compaction should PRIORITISE preserving all information related to the focu
         compress_end: int,
         topic_boundaries: List[int],
         telemetry: Dict[str, Any],
+        memory_context: str = "",
     ) -> Optional[str]:
         """Generate a ``## Topics`` summary text by calling the LLM once per topic.
 
@@ -4979,10 +4994,12 @@ This compaction should PRIORITISE preserving all information related to the focu
                         label = content.strip()[:80]
                         break
 
+            topic_label = f"### Topic {ti + 1}: {label}"
             try:
                 summary = self._generate_summary(
                     seg_msgs,
                     focus_topic=label,
+                    memory_context=memory_context,
                 )
                 if summary:
                     # Apply per-topic output bound when configured.
@@ -4991,22 +5008,56 @@ This compaction should PRIORITISE preserving all information related to the focu
                         and len(summary) > self.topic_aware_max_chars
                     ):
                         summary = summary[: self.topic_aware_max_chars]
-                    topic_summaries.append(
-                        f"### Topic {ti + 1}: {label}\n{summary}"
-                    )
+                    topic_summaries.append(f"{topic_label}\n{summary}")
+                    continue
             except Exception:
                 logger.warning(
                     "Topic-aware summary failed for topic %d/%d (label=%r)",
                     ti + 1, n_topics, label[:40] if label else "(none)",
                     exc_info=True,
                 )
+            # Deterministic fallback: every topic MUST have an entry
+            # even when the LLM call fails or returns None. This satisfies
+            # the minimal-index-per-topic requirement (#62595).
+            topic_summaries.append(
+                f"{topic_label}\n(Topic summary unavailable — LLM call failed)"
+            )
 
         if not topic_summaries:
             return None  # All topics failed → fallback
 
         assembled = ["## Topics"] + topic_summaries
         telemetry["chunk_count"] = n_topics
-        return "\n\n".join(assembled)
+
+        # Enforce total assembled-summary budget when configured.
+        # topic_aware_max_tokens is a token count — convert to chars
+        # with a conservative 4 chars/token ratio.
+        result = "\n\n".join(assembled)
+        if self.topic_aware_max_tokens is not None:
+            max_chars = max(200, self.topic_aware_max_tokens * 4)
+            if len(result) > max_chars:
+                # Truncate with a proportional cut: keep headers intact,
+                # trim topic bodies proportionally.
+                header = "## Topics\n\n"
+                body = result[len(header):]
+                available = max_chars - len(header)
+                if available > 0 and len(body) > available:
+                    # Proportional truncation across topics
+                    topic_sections = body.split("\n### Topic ")
+                    total = sum(len(s) for s in topic_sections)
+                    if total > 0:
+                        factor = available / total
+                        trimmed = []
+                        for i, section in enumerate(topic_sections):
+                            prefix = "\n### Topic " if i > 0 else ""
+                            budget = int(len(prefix + section) * factor)
+                            if budget < 80:
+                                budget = 80  # Minimum per topic
+                            trimmed.append((prefix + section)[:budget])
+                        result = header + "".join(trimmed)
+                    else:
+                        result = result[:max_chars]
+        return result
 
     def compress(
         self,
@@ -5187,6 +5238,7 @@ This compaction should PRIORITISE preserving all information related to the focu
                     compress_end,
                     topic_boundaries,
                     telemetry,
+                    memory_context=memory_context,
                 )
 
         turns_to_summarize = messages[compress_start:compress_end]
