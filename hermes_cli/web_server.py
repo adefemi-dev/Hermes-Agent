@@ -6076,6 +6076,111 @@ def get_model_info(profile: Optional[str] = None):
         return dict(_EMPTY_MODEL_INFO)
 
 
+@app.get("/api/model/delegate")
+def get_delegate_model_info(profile: Optional[str] = None):
+    """Return the current subagent model override status.
+
+    When ``delegation.model`` / ``delegation.provider`` are unset,
+    ``inherits_parent`` is true and subagents run on whatever the parent
+    is using.  New children read this on every spawn — no restart needed.
+    """
+    try:
+        with _profile_scope(profile):
+            from hermes_cli.subagent_model import (
+                get_subagent_model_status,
+                get_subagent_reasoning_status,
+            )
+
+            status = get_subagent_model_status()
+            reasoning = get_subagent_reasoning_status()
+            return {
+                "model": status.model,
+                "provider": status.provider,
+                "inherits_parent": status.inherits_parent,
+                "reasoning_effort": reasoning.effort,
+                "inherits_parent_reasoning": reasoning.inherits_parent,
+            }
+    except Exception:
+        _log.exception("GET /api/model/delegate failed")
+        return {
+            "model": None,
+            "provider": None,
+            "inherits_parent": True,
+            "reasoning_effort": None,
+            "inherits_parent_reasoning": True,
+        }
+
+
+@app.post("/api/model/delegate")
+def set_delegate_model(
+    body: dict,
+    profile: Optional[str] = None,
+):
+    """Pin or reset the subagent model override.
+
+    Body shapes:
+      - {"model": "sonnet", "provider": "anthropic"} → pin
+      - {"reset": true}                               → remove model override
+      - {"reasoning_effort": "high"}                 → set child reasoning
+      - {"reset_reasoning": true}                     → inherit parent reasoning
+    """
+    try:
+        with _profile_scope(profile):
+            reset = bool(body.get("reset"))
+            reset_reasoning = bool(body.get("reset_reasoning"))
+            model = str(body.get("model") or "").strip()
+            provider = str(body.get("provider") or "").strip()
+            reasoning_effort = str(body.get("reasoning_effort") or "").strip()
+
+            model_mutation = reset or bool(model)
+            reasoning_mutation = reset_reasoning or bool(reasoning_effort)
+            if model_mutation and reasoning_mutation:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Update subagent model and reasoning in separate requests",
+                )
+
+            if reset:
+                from hermes_cli.subagent_model import reset_subagent_model
+
+                status = reset_subagent_model()
+            elif model:
+                from hermes_cli.subagent_model import set_subagent_model
+
+                status = set_subagent_model(model, provider=provider or None)
+            if reset_reasoning:
+                from hermes_cli.subagent_model import reset_subagent_reasoning_effort
+
+                reset_subagent_reasoning_effort()
+            elif reasoning_effort:
+                from hermes_cli.subagent_model import set_subagent_reasoning_effort
+
+                set_subagent_reasoning_effort(reasoning_effort)
+
+            from hermes_cli.subagent_model import (
+                get_subagent_model_status,
+                get_subagent_reasoning_status,
+            )
+
+            status = get_subagent_model_status()
+            reasoning = get_subagent_reasoning_status()
+
+            return {
+                "model": status.model,
+                "provider": status.provider,
+                "inherits_parent": status.inherits_parent,
+                "reasoning_effort": reasoning.effort,
+                "inherits_parent_reasoning": reasoning.inherits_parent,
+            }
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        _log.exception("POST /api/model/delegate failed")
+        raise HTTPException(status_code=500, detail="Failed to update subagent model")
+
+
 # ---------------------------------------------------------------------------
 # Model assignment — pick provider+model for main slot or auxiliary slots.
 # Mirrors the model.options JSON-RPC from tui_gateway but uses REST so the

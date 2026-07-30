@@ -16,6 +16,8 @@ const getGlobalModelInfo = vi.fn()
 const getGlobalModelOptions = vi.fn()
 const getAuxiliaryModels = vi.fn()
 const getMoaModels = vi.fn()
+const getDelegateModelInfo = vi.fn()
+const setDelegateModel = vi.fn()
 const setModelAssignment = vi.fn()
 const getRecommendedDefaultModel = vi.fn()
 const saveMoaModels = vi.fn()
@@ -32,6 +34,8 @@ vi.mock('@/hermes', () => ({
   getGlobalModelOptions: () => getGlobalModelOptions(),
   getAuxiliaryModels: () => getAuxiliaryModels(),
   getMoaModels: () => getMoaModels(),
+  getDelegateModelInfo: () => getDelegateModelInfo(),
+  setDelegateModel: (body: unknown) => setDelegateModel(body),
   setModelAssignment: (body: unknown) => setModelAssignment(body),
   getRecommendedDefaultModel: (slug: string) => getRecommendedDefaultModel(slug),
   saveMoaModels: (body: unknown) => saveMoaModels(body),
@@ -71,6 +75,58 @@ beforeEach(() => {
     tasks: [{ task: 'vision', provider: 'auto', model: '', base_url: '' }]
   })
   getMoaModels.mockResolvedValue(null)
+  getDelegateModelInfo.mockResolvedValue({
+    model: null,
+    provider: null,
+    inherits_parent: true,
+    reasoning_effort: null,
+    inherits_parent_reasoning: true
+  })
+  setDelegateModel.mockImplementation(
+    async (body: {
+      model?: string
+      provider?: string
+      reasoning_effort?: string
+      reset?: boolean
+      reset_reasoning?: boolean
+    }) => {
+      if (body.reasoning_effort) {
+        return {
+          model: null,
+          provider: null,
+          inherits_parent: true,
+          reasoning_effort: body.reasoning_effort,
+          inherits_parent_reasoning: false
+        }
+      }
+
+      if (body.reset_reasoning) {
+        return {
+          model: null,
+          provider: null,
+          inherits_parent: true,
+          reasoning_effort: null,
+          inherits_parent_reasoning: true
+        }
+      }
+
+      return body.reset
+        ? {
+            model: null,
+            provider: null,
+            inherits_parent: true,
+            reasoning_effort: null,
+            inherits_parent_reasoning: true
+          }
+        : {
+            model: body.model ?? null,
+            provider: body.provider ?? null,
+            inherits_parent: false,
+            reasoning_effort: null,
+            inherits_parent_reasoning: true
+          }
+    }
+  )
   setModelAssignment.mockResolvedValue({ provider: 'nous', model: 'hermes-4', gateway_tools: [] })
   getRecommendedDefaultModel.mockResolvedValue({ provider: 'nous', model: 'hermes-4', free_tier: null })
   setEnvVar.mockResolvedValue({ ok: true })
@@ -113,6 +169,52 @@ describe('ModelSettings', () => {
     // "Nous" shows in both the trigger and the open list.
     expect((await screen.findAllByText('Nous')).length).toBeGreaterThan(0)
     expect(screen.queryByText(/DeepSeek/)).toBeNull()
+  })
+
+  it('selects and resets the subagent model from the shared catalog', async () => {
+    await renderModelSettings()
+
+    const inheritLabel = await screen.findByText('Inherit parent model')
+    const trigger = inheritLabel.closest('button')
+    expect(trigger).not.toBeNull()
+    fireEvent.click(trigger!)
+    fireEvent.click(await screen.findByText('Nous — hermes-4-mini'))
+
+    await waitFor(() =>
+      expect(setDelegateModel).toHaveBeenCalledWith({ provider: 'nous', model: 'hermes-4-mini' })
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Inherit parent' }))
+    await waitFor(() => expect(setDelegateModel).toHaveBeenCalledWith({ reset: true }))
+  })
+
+  it('sets and resets reasoning for newly spawned subagents', async () => {
+    await renderModelSettings()
+
+    const reasoning = await screen.findByRole('combobox', { name: 'Subagent reasoning' })
+    fireEvent.click(reasoning)
+    fireEvent.click(await screen.findByRole('option', { name: 'High' }))
+    await waitFor(() => expect(setDelegateModel).toHaveBeenCalledWith({ reasoning_effort: 'high' }))
+
+    fireEvent.click(await screen.findByRole('combobox', { name: 'Subagent reasoning' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Inherit parent' }))
+    await waitFor(() => expect(setDelegateModel).toHaveBeenCalledWith({ reset_reasoning: true }))
+  })
+
+  it('renders a model-only subagent override instead of inheritance', async () => {
+    getDelegateModelInfo.mockResolvedValueOnce({
+      model: 'legacy-model',
+      provider: null,
+      inherits_parent: false
+    })
+
+    await renderModelSettings()
+
+    const selected = await screen.findByText('auto — legacy-model')
+    const trigger = selected.closest('[role="combobox"]')
+    expect(trigger).not.toBeNull()
+    expect(trigger?.textContent).not.toContain('Inherit parent model')
+    expect(await screen.findByRole('button', { name: 'Inherit parent' })).not.toBeNull()
+    expect(setDelegateModel).not.toHaveBeenCalled()
   })
 
   it.each(['custom', 'local', 'custom:lab'])(
