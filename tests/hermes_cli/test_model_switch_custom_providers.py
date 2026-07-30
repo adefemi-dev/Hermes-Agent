@@ -13,7 +13,6 @@ the behavior under test.
 import hermes_cli.providers as providers_mod
 import pytest
 from hermes_cli.model_switch import list_authenticated_providers, switch_model
-from hermes_cli.providers import resolve_provider_full
 
 
 _MOCK_VALIDATION = {
@@ -115,17 +114,6 @@ def test_list_authenticated_providers_can_skip_custom_provider_live_probe(monkey
     row = next(p for p in providers if p["slug"] == "custom:slow-local")
     assert row["models"] == ["local-model"]
     assert row["total_models"] == 1
-
-
-
-
-
-
-    assert resolved is not None
-    assert resolved.id == "custom:local-(127.0.0.1:4141)"
-    assert resolved.name == "Local (127.0.0.1:4141)"
-    assert resolved.base_url == "http://127.0.0.1:4141/v1"
-    assert resolved.source == "user-config"
 
 
 def test_list_authenticated_providers_includes_active_bare_custom_endpoint(monkeypatch):
