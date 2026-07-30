@@ -19,6 +19,8 @@ import type {
   CustomEndpointsResponse,
   CustomEndpointUpdate,
   CustomEndpointValidationResponse,
+  DashboardHandoffTicketResponse,
+  DashboardRemoteAccessResponse,
   DebugShareResponse,
   ElevenLabsVoicesResponse,
   EnvVarInfo,
@@ -153,6 +155,8 @@ export type {
   CustomEndpointsResponse,
   CustomEndpointUpdate,
   CustomEndpointValidationResponse,
+  DashboardHandoffTicketResponse,
+  DashboardRemoteAccessResponse,
   DebugShareResponse,
   ElevenLabsVoice,
   ElevenLabsVoicesResponse,
@@ -668,6 +672,28 @@ export function getStatus(): Promise<StatusResponse> {
   return window.hermesDesktop.api<StatusResponse>({
     ...profileScoped(),
     path: '/api/status'
+  })
+}
+
+export function getDashboardRemoteAccess(profile?: string): Promise<DashboardRemoteAccessResponse> {
+  return window.hermesDesktop.api<DashboardRemoteAccessResponse>({
+    ...(profile ? { profile } : profileScoped()),
+    path: '/api/dashboard/remote-access'
+  })
+}
+
+export function getDashboardHandoffTicket(
+  sessionId: string,
+  profile?: string
+): Promise<DashboardHandoffTicketResponse> {
+  return window.hermesDesktop.api<DashboardHandoffTicketResponse>({
+    ...(profile ? { profile } : profileScoped()),
+    body: {
+      profile: profile || '',
+      session_id: sessionId
+    },
+    method: 'POST',
+    path: '/api/auth/handoff-ticket'
   })
 }
 
