@@ -52,7 +52,7 @@ export function handleNumberedListKey(editor: HTMLElement, key: NumberedListKey)
 
   if (key === 'Enter') {
     if (blankMarker) {
-      const separator = lineEndIndex === -1 ? '\\n' : ''
+      const separator = lineEndIndex === -1 ? '\n' : ''
       nextText = `${text.slice(0, lineStart)}${separator}${text.slice(lineEnd)}`
       nextCaret = lineStart + 1
     } else {
