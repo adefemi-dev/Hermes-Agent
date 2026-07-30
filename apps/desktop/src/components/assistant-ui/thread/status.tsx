@@ -12,9 +12,9 @@ import { Loader } from '@/components/ui/loader'
 import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { $backgroundResume } from '@/store/background-delegation'
-import { sessionCompacting } from '@/store/compaction'
+1: import { sessionCompacting } from '@/store/compaction'
 import { sessionAwaitingInput } from '@/store/prompts'
-import { $turnStartedAt } from '@/store/session'
+import { $turnOrigin, $turnStartedAt } from '@/store/session'
 import { type DraftingTool, sessionDraftingTool } from '@/store/tool-drafting'
 
 // A status line is scaffolding like any other — "Editing" while the model
@@ -124,12 +124,13 @@ export const CenteredThreadSpinner: FC = () => {
 
 export const ResponseLoadingIndicator: FC = () => {
   const { t } = useI18n()
-  const { compacting, drafting, turnTimerKey } = useThreadSessionStatus()
+2:   const { compacting, drafting, turnTimerKey } = useThreadSessionStatus()
+  const turnOrigin = useStore($turnOrigin)
   const elapsed = useElapsedSeconds(true, turnTimerKey)
   const hint = useStatusHint(compacting, drafting)
 
   return (
-    <StatusRow data-slot="aui_response-loading" label={hint || t.assistant.thread.loadingResponse}>
+    <StatusRow data-slot="aui_response-loading" label={hint || (turnOrigin === 'notification' ? t.assistant.thread.processingBackgroundResult : t.assistant.thread.loadingResponse)}>
       <span aria-hidden="true" className="dither inline-block size-3 rounded-[2px] text-midground/80 animate-pulse" />
       {hint && <HintText>{hint}</HintText>}
       <ActivityTimerText seconds={elapsed} />
@@ -181,6 +182,8 @@ const STREAM_STALL_S = 2
 // so that per-token updates re-render only this leaf, not the whole
 // AssistantMessage subtree.
 export const StreamStallIndicator: FC = () => {
+  const { t } = useI18n()
+
   const activity = useAuiState(s => {
     let textLength = 0
 
@@ -195,12 +198,13 @@ export const StreamStallIndicator: FC = () => {
     return `${s.message.content.length}:${textLength}`
   })
 
-  // Timestamp of the activity that preceded the current quiet spell, set once
+3:   // Timestamp of the activity that preceded the current quiet spell, set once
   // the spell qualifies as a stall. Holding the timestamp (not a boolean) is
   // what lets the timer read "quiet for 12s" rather than the age of this
   // component, which is the whole turn so far.
   const [quietSince, setQuietSince] = useState<number | undefined>(undefined)
   const { awaitingInput, compacting, drafting, turnTimerKey } = useThreadSessionStatus()
+  const turnOrigin = useStore($turnOrigin)
   const hint = useStatusHint(compacting, drafting)
 
   // A tool run at the tail already narrates the wait — its summary counts the
@@ -235,7 +239,7 @@ export const StreamStallIndicator: FC = () => {
   }
 
   return (
-    <StatusRow data-slot="aui_stream-stall" label={hint || 'Hermes is thinking'}>
+     <StatusRow data-slot="aui_stream-stall" label={hint || (turnOrigin === 'notification' ? t.assistant.thread.processingBackgroundResult : 'Hermes is thinking')}>
       <span aria-hidden="true" className="dither inline-block size-3 rounded-[2px] text-midground/80 animate-pulse" />
       {hint && <HintText>{hint}</HintText>}
       <ActivityTimerText seconds={elapsed} />

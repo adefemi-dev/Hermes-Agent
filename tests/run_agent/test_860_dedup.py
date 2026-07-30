@@ -71,6 +71,7 @@ class TestFlushDeduplication:
             finally:
                 db.close()
 
+ @theirs
 
 
     def test_flush_reset_after_compression(self):

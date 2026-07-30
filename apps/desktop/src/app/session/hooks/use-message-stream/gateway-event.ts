@@ -6,6 +6,7 @@ import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 import { writeAgentTerminalChunk } from '@/app/right-sidebar/terminal/agent-terminal-stream'
 import { readActiveTerminal } from '@/app/right-sidebar/terminal/buffer'
 import { closeAgentTerminalByProc } from '@/app/right-sidebar/terminal/terminals'
+import { reconcileClientTurnState } from '@/app/session/turn-state'
 import { burstVibeHearts } from '@/components/chat/vibe-hearts'
 import { translateNow } from '@/i18n'
 import { type GatewayEventPayload, textPart } from '@/lib/chat-messages'
@@ -168,7 +169,8 @@ interface GatewayEventDeps {
     sessionId: string,
     text: string,
     responsePreviewed?: boolean,
-    failure?: { error: string; partial: boolean }
+    failure?: { error: string; partial: boolean },
+    disposition?: { suppressFeedback?: boolean }
   ) => void
   failAssistantMessage: (sessionId: string, errorMessage: string) => void
   flushQueuedDeltas: (sessionId?: string) => void
@@ -418,35 +420,35 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           }
         }
 
-        if (sessionId && hasStatePatch) {
-          updateSessionState(
-            sessionId,
-            state => ({
-              ...state,
-              ...statePatch,
-              branch: statePatch.branch ?? state.branch,
-              cwd: statePatch.cwd ?? state.cwd
-            }),
-            payload?.stored_session_id || undefined
-          )
-        }
-
-        // The running→busy transition must reach EVERY session, not just the
-        // active one. The `apply` gate above correctly scopes view-only side
-        // effects (setCurrentCwd, etc.) to the focused chat,
-        // but the per-session busy state is what drives the sidebar working
-        // indicator — a background session's turn start/finish must update
-        // its dot without the user opening it. updateSessionState only
-        // mutates the per-runtime cache entry, and syncSessionStateToView
-        // guards the view publish to the active session, so this is safe.
-        if (runningChanged && sessionId) {
+        if (
+          sessionId &&
+          (hasStatePatch ||
+            runningChanged ||
+            payload?.turn_generation !== undefined ||
+            payload?.turn_state_revision !== undefined ||
+            Object.hasOwn(payload ?? {}, 'turn_origin'))
+        ) {
           updateSessionState(
             sessionId,
             state => {
-              const busy = Boolean(payload!.running)
+              const reconciled = reconcileClientTurnState(state, payload, 'snapshot')
+              const turnState = reconciled.accepted ? reconciled.state : state
+
+              const next = {
+                ...turnState,
+                ...statePatch,
+                branch: statePatch.branch ?? turnState.branch,
+                cwd: statePatch.cwd ?? turnState.cwd
+              }
+
+              if (!reconciled.accepted || !runningChanged) {
+                return next
+              }
+
+              const busy = reconciled.state.busy
 
               if (state.busy === busy && (busy || !state.awaitingResponse)) {
-                return state
+                return next
               }
 
               if (busy) {
@@ -456,24 +458,22 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
                 // running is still true in the heartbeat. The turn's
                 // finally block will emit running=false to clear busy.
                 if (state.interrupted) {
-                  return state
+                  return next
                 }
 
                 return {
-                  ...state,
-                  busy,
+                  ...next,
                   turnStartedAt: state.turnStartedAt ?? Date.now()
                 }
               }
 
               if (state.awaitingResponse && !state.sawAssistantPayload) {
-                return state
+                return { ...next, busy: state.busy }
               }
 
               return {
-                ...state,
+                ...next,
                 awaitingResponse: false,
-                busy,
                 pendingBranchGroup: null,
                 streamId: null,
                 turnStartedAt: null
@@ -509,6 +509,31 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           return
         }
 
+        const startedAt = Date.now()
+        let accepted = false
+
+        updateSessionState(sessionId, state => {
+          const reconciled = reconcileClientTurnState(state, payload, 'start')
+
+          if (!reconciled.accepted) {
+            return state
+          }
+
+          accepted = true
+
+          return {
+            ...reconciled.state,
+            awaitingResponse: true,
+            sawAssistantPayload: false,
+            interrupted: false,
+            turnStartedAt: startedAt
+          }
+        })
+
+        if (!accepted) {
+          return
+        }
+
         flushQueuedDeltas(sessionId)
         pruneFinishedSessionSubagents(sessionId)
         setSessionCompacting(sessionId, false)
@@ -541,12 +566,18 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             sawAssistantPayload: false,
             interrupted: false,
             interimBoundaryPending: false,
+            turnOrigin:
+              payload?.turn_origin === 'notification' ||
+              payload?.turn_origin === 'goal' ||
+              payload?.turn_origin === 'user'
+                ? payload.turn_origin
+                : 'user',
             turnStartedAt: Date.now()
           }
         })
 
         if (isActiveEvent) {
-          setTurnStartedAt(Date.now())
+          setTurnStartedAt(startedAt)
         }
       } else if (event.type === 'message.delta') {
         if (sessionId) {
@@ -671,6 +702,29 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           return
         }
 
+        const completedOrigin =
+          payload?.turn_origin === 'notification' || payload?.turn_origin === 'goal' || payload?.turn_origin === 'user'
+            ? payload.turn_origin
+            : null
+
+        let accepted = false
+
+        updateSessionState(sessionId, state => {
+          const reconciled = reconcileClientTurnState(state, payload, 'settle')
+
+          if (!reconciled.accepted) {
+            return state
+          }
+
+          accepted = true
+
+          return reconciled.state
+        })
+
+        if (!accepted) {
+          return
+        }
+
         // Turn ended — drop any blocking prompt still open for THIS session
         // (e.g. interrupted, or the approval already resolved). Scoped to the
         // session so a background turn finishing can't wipe the active chat's
@@ -685,8 +739,12 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
         flushQueuedDeltas(sessionId)
 
+        const suppressFeedback = sessionInterrupted(sessionId) && completedOrigin === 'notification'
+
         // Keyed by session so only one window beeps when several are open.
-        playCompletionSound(sessionId)
+        if (!suppressFeedback) {
+          playCompletionSound(sessionId)
+        }
 
         const finalText = coerceGatewayText(payload?.text) || coerceGatewayText(payload?.rendered)
 
@@ -701,7 +759,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
               }
             : undefined
 
-        completeAssistantMessage(sessionId, finalText, payload?.response_previewed, failure)
+        completeAssistantMessage(sessionId, finalText, payload?.response_previewed, failure, { suppressFeedback })
 
         // Structured billing wall forwarded by the gateway (out of credits /
         // payment required) — cache it + raise a billing-specific toast.
@@ -717,12 +775,14 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           // toolRunning/reasoning AND sets celebrate together) so no stray "run"
           // frame leaks to the sprite — including the popped-out overlay, which
           // mirrors each activity change. The jump runs ~2 loops, then settles.
-          flashPetActivity({ celebrate: true, reasoning: false, toolRunning: false }, 2200)
+          if (!suppressFeedback) {
+            flashPetActivity({ celebrate: true, reasoning: false, toolRunning: false }, 2200)
+          }
 
           // Light up the pet's mail icon if the user wasn't looking when the turn
           // finished — a glanceable "new message" hint on the popped-out overlay.
           // Cleared when they open the app via the mail icon or refocus the window.
-          if (typeof document !== 'undefined' && !document.hasFocus()) {
+          if (!suppressFeedback && typeof document !== 'undefined' && !document.hasFocus()) {
             markPetUnread()
           }
         }
