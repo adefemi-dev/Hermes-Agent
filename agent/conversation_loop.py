@@ -6497,15 +6497,28 @@ def run_conversation(
                     )
                     if _truly_empty and (not _has_structured or _prefill_exhausted) and agent._empty_content_retries < 3:
                         agent._empty_content_retries += 1
+                        # Backoff before retry — empty responses are often
+                        # transient provider hiccups (e.g. z.ai GLM-5-Turbo
+                        # intermittently returns empty on 1st attempt).
+                        # Immediate retries hit the same transient state;
+                        # a short jittered pause lets the provider recover.
+                        _empty_wait = jittered_backoff(
+                            agent._empty_content_retries,
+                            base_delay=1.0,
+                            max_delay=5.0,
+                        )
                         logger.warning(
                             "Empty response (no content or reasoning) — "
-                            "retry %d/3 (model=%s)",
-                            agent._empty_content_retries, agent.model,
+                            "retry %d/3 in %.1fs (model=%s)",
+                            agent._empty_content_retries, _empty_wait,
+                            agent.model,
                         )
                         agent._buffer_status(
                             f"⚠️ Empty response from model — retrying "
+                            f"in {_empty_wait:.1f}s "
                             f"({agent._empty_content_retries}/3)"
                         )
+                        time.sleep(_empty_wait)
                         continue
 
                     # ── Exhausted retries — try fallback provider ──
