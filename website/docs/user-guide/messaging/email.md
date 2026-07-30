@@ -120,7 +120,30 @@ Replies are sent via SMTP with proper email threading:
 - **In-Reply-To** and **References** headers maintain the thread
 - **Subject line** preserved with `Re:` prefix (no double `Re: Re:`)
 - **Message-ID** generated with the agent's domain
-- Responses are sent as plain text (UTF-8)
+- Responses are sent as `multipart/alternative` with plain text (UTF-8) and styled HTML
+- HTML is rendered from Markdown with inline CSS for email client compatibility
+- Falls back to plain text only if the `markdown` library is not installed
+
+### HTML Formatting
+
+By default, outbound emails include both plain text and styled HTML. HTML is rendered from Markdown using inline CSS (compatible with Gmail, Apple Mail, Thunderbird, etc.).
+
+To disable HTML and send plain-text-only emails, add to your `config.yaml`:
+
+```yaml
+platforms:
+  email:
+    html_format: false
+```
+
+When `html_format: true` (default), the MIME structure is:
+- **Without attachments:** `multipart/alternative` (plain + HTML)
+- **With attachments:** `multipart/mixed` > `multipart/alternative` (plain + HTML) + attachment
+
+When `html_format: false`:
+- All emails are sent as `text/plain` only
+
+HTML is sanitized using an allowlist policy: only safe structural tags are allowed, event handlers and unsafe URLs are stripped, and `<script>`/`<style>` blocks are removed.
 
 ### File Attachments
 
