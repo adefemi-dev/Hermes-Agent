@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { requestComposerFocus, requestComposerInsert } from '@/app/chat/composer/focus'
 
-import { QuoteSelectionContextMenu, quoteSelectedText } from './quote-selection'
+import { hasSelectedTextWithin, QuoteSelectionContextMenu, quoteSelectedText } from './quote-selection'
 
 vi.mock('@/app/chat/composer/focus', () => ({
   requestComposerFocus: vi.fn(),
@@ -33,6 +33,21 @@ function openContextMenu(target: HTMLElement) {
 describe('quoteSelectedText', () => {
   it('prefixes every selected line, including blank lines', () => {
     expect(quoteSelectedText('first\n\nthird\r\nfourth')).toBe('> first\n> \n> third\n> fourth')
+  })
+})
+
+describe('hasSelectedTextWithin', () => {
+  it('accepts a local selection and rejects an empty selection', () => {
+    const message = document.createElement('div')
+    message.textContent = 'message text'
+    document.body.append(message)
+
+    expect(hasSelectedTextWithin(message)).toBe(false)
+    selectText(message)
+    expect(hasSelectedTextWithin(message)).toBe(true)
+
+    window.getSelection()?.removeAllRanges()
+    message.remove()
   })
 })
 
