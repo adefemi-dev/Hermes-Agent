@@ -14,6 +14,8 @@ from __future__ import annotations
 
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 import tools.lazy_deps as ld
 
@@ -141,6 +143,49 @@ class TestEnsure:
         )
         with pytest.raises(ld.FeatureUnavailable, match="still not importable"):
             ld.ensure("test.cache", prompt=False)
+
+    def test_computer_use_repairs_vulnerable_server_dependencies(self, monkeypatch):
+        """The runtime installer upgrades every protected server dependency."""
+        import importlib.metadata as metadata
+
+        floors = {
+            "mcp": Version("1.28.1"),
+            "starlette": Version("1.3.1"),
+        }
+        installed = {
+            "mcp": "1.26.0",
+            "starlette": "0.46.1",
+        }
+        specs = ld.feature_specs("tool.computer_use")
+        requirements = {
+            Requirement(spec).name.lower(): Requirement(spec)
+            for spec in specs
+        }
+
+        assert requirements.keys() == floors.keys()
+        monkeypatch.setattr(metadata, "version", installed.__getitem__)
+        monkeypatch.setattr(ld, "_allow_lazy_installs", lambda: True)
+        assert ld.feature_missing("tool.computer_use") == specs
+
+        def install(requested, **_kwargs):
+            assert requested == specs
+            for name, requirement in requirements.items():
+                exact_versions = [
+                    clause.version
+                    for clause in requirement.specifier
+                    if clause.operator == "=="
+                ]
+                assert len(exact_versions) == 1
+                installed[name] = exact_versions[0]
+            return ld._InstallResult(True, "ok", "")
+
+        monkeypatch.setattr(ld, "_venv_pip_install", install)
+
+        ld.ensure("tool.computer_use", prompt=False)
+
+        assert ld.feature_missing("tool.computer_use") == ()
+        for package, floor in floors.items():
+            assert Version(installed[package]) >= floor
 
 
 # ---------------------------------------------------------------------------
