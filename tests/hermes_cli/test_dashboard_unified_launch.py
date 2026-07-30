@@ -84,6 +84,42 @@ class TestUnifiedDashboardRouting:
         assert listening_calls == []
         assert execs == []
 
+    def test_dashboard_defers_mcp_discovery_until_ws_backend(self, main_mod, monkeypatch):
+        """An unvisited dashboard must not launch MCP servers at startup.
 
+        The /api/ws sidecar starts discovery on first chat connection, before
+        agent construction, so MCP tools are still available without keeping an
+        idle dashboard writing mcp-stderr.log.
+        """
+        monkeypatch.setattr(
+            "hermes_cli.profiles.get_active_profile_name", lambda: "default"
+        )
+        monkeypatch.delenv("HERMES_WEB_DIST", raising=False)
+        monkeypatch.setattr(main_mod, "_sync_bundled_skills_quietly", lambda: None)
+        monkeypatch.setattr(main_mod, "_build_web_ui", lambda *_a, **_k: True)
+        monkeypatch.setitem(sys.modules, "fastapi", types.SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            "hermes_logging",
+            types.SimpleNamespace(setup_logging=lambda **_k: None),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "hermes_cli.plugins",
+            types.SimpleNamespace(discover_plugins=lambda: None),
+        )
+        calls = []
+        monkeypatch.setattr(
+            "hermes_cli.mcp_startup.start_background_mcp_discovery",
+            lambda **kwargs: calls.append(kwargs),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "hermes_cli.web_server",
+            types.SimpleNamespace(start_server=lambda **_kwargs: None),
+        )
 
+        main_mod.cmd_dashboard(_args())
 
+        assert calls == []
