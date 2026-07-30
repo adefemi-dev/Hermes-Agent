@@ -137,6 +137,14 @@ LEGACY_SUMMARY_PREFIX = "[CONTEXT SUMMARY]:"
 # "is_compressed_summary" would reach the wire and trip exactly that.
 COMPRESSED_SUMMARY_METADATA_KEY = "_compressed_summary"
 COMPRESSED_SUMMARY_HAS_USER_TURN_KEY = "_compressed_summary_has_user_turn"
+# Which mechanism produced a summary marker. Micro-compaction supersedes its
+# own markers because its rolling summary is cumulative — each marker contains
+# everything the previous one held. That guarantee covers ITS lineage only:
+# a batch-compaction marker summarizes a different span, so deleting one
+# destroys content nothing else holds. Untagged markers (legacy sessions, or
+# any future producer) are treated as foreign and are never superseded.
+COMPRESSED_SUMMARY_SOURCE_KEY = "_compressed_summary_source"
+_MICRO_COMPACT_SOURCE = "micro"
 _DB_PERSISTED_MARKER = "_db_persisted"
 
 _NO_USER_TASK_SENTINEL = "None. This session contains no user-authored turns."
@@ -363,6 +371,11 @@ _SUMMARY_RATIO = 0.20
 # Summaries must stay within a 1K-10K token envelope — anything larger is
 # itself a context-pressure source and slows every compaction.
 _SUMMARY_TOKENS_CEILING = 10_000
+
+# Micro-compaction failure guard: after this many consecutive failures on the
+# same cursor position, skip the stuck exchange and advance the cursor so the
+# system doesn't busy-loop on an unsummarizable exchange every turn.
+_MICRO_COMPACT_MAX_CONSECUTIVE_FAILURES = 3
 
 # Aggregate cap on the serialized turn block fed to the summarizer prompt
 # (chars). Per-message truncation (_CONTENT_MAX / _TOOL_ARGS_MAX) alone is
@@ -1290,6 +1303,15 @@ class ContextCompressor(ContextEngine):
         self._active_compression_telemetry = None
         self._compression_telemetry_seed = None
 
+        # Micro-compaction state reset
+        self._micro_compact_cursor = 0
+        self._micro_compact_rolling_summary = ""
+        self._micro_compact_consecutive_failures = 0
+        self._micro_compact_last_failure_cursor = -1
+        self._micro_compact_passes = 0
+        self._micro_compact_tokens_saved_total = 0
+        self._micro_compact_turns_since_pass = 0
+
     def _begin_compression_telemetry(
         self,
         *,
@@ -2135,6 +2157,25 @@ class ContextCompressor(ContextEngine):
         # When False (default = historical behavior), insert a
         # deterministic "summary unavailable" handoff and drop the middle window.
         self.abort_on_summary_failure = abort_on_summary_failure
+
+        # ── Micro-compaction (per-turn rolling compaction) ─────────
+        # Default: OFF. Each pass rewrites already-sent history, so it breaks
+        # the prompt-cache prefix every turn instead of at an episodic
+        # boundary. Operators opt in via `compression.micro_compact: true`.
+        self._micro_compact_enabled: bool = False
+        self._micro_compact_cursor: int = 0
+        self._micro_compact_rolling_summary: str = ""
+        self._micro_compact_consecutive_failures: int = 0
+        self._micro_compact_last_failure_cursor: int = -1
+        self._micro_compact_defrag_threshold_tokens: int = 2000
+        self._micro_compact_passes: int = 0
+        self._micro_compact_tokens_saved_total: int = 0
+        # Cadence: run a pass every Nth completed turn. Each pass rewrites
+        # already-sent history and so breaks the prompt-cache prefix, which
+        # makes this the dial that sets how often that break is paid. 1 =
+        # every turn (most aggressive reclaim, one break per turn).
+        self._micro_compact_every_n_turns: int = 1
+        self._micro_compact_turns_since_pass: int = 0
 
         # Defer context-length resolution to first access (#32221):
         # get_model_context_length() can issue a synchronous /models HTTP
@@ -4986,6 +5027,860 @@ This compaction should PRIORITISE preserving all information related to the focu
     # ------------------------------------------------------------------
     # Main compression entry point
     # ------------------------------------------------------------------
+
+    def _resolve_compact_cursor(
+        self,
+        messages: List[Dict[str, Any]],
+        head_end: int,
+        tail_start: int,
+    ) -> int:
+        """Derive the micro-compaction cursor from in-memory state or transcript scan.
+
+        Returns the index of the first message that has NOT yet been absorbed
+        into the rolling summary.  If the in-memory cursor ``_micro_compact_cursor``
+        is valid (non-zero and within the compressible window), use it directly.
+        Otherwise scan from *head_end* through *tail_start* for the last context
+        summary marker and set the cursor past it.
+        """
+        if self._micro_compact_cursor > head_end and self._micro_compact_cursor < tail_start:
+            return self._micro_compact_cursor
+        # Scan transcript for the last summary marker
+        last_summary_idx = -1
+        for idx in range(head_end, tail_start):
+            if self._is_context_summary_message(messages[idx]):
+                last_summary_idx = idx
+        if last_summary_idx >= head_end:
+            cursor = last_summary_idx + 1
+            # Resumed session: in-memory state is gone but the marker survives.
+            # Carry its text forward so the next pass merges into the existing
+            # history instead of replacing it with a single-exchange summary.
+            if not self._micro_compact_rolling_summary.strip():
+                recovered = self._rolling_summary_from_marker(
+                    messages[last_summary_idx].get("content")
+                )
+                if recovered:
+                    self._micro_compact_rolling_summary = recovered
+                    logger.info(
+                        "Micro-compaction: recovered rolling summary from "
+                        "transcript (%d chars)", len(recovered),
+                    )
+        else:
+            cursor = head_end
+        self._micro_compact_cursor = cursor
+        return cursor
+
+    def _find_one_exchange(
+        self,
+        messages: List[Dict[str, Any]],
+        start: int,
+        tail_start: int,
+    ) -> Optional[tuple[int, int]]:
+        """Find the next complete exchange starting at *start*.
+
+        An exchange is an assistant message plus its tool results.  Returns
+        ``(exchange_start, exchange_end)`` indices into *messages*, or ``None``
+        if no complete exchange is available before *tail_start*.
+
+        Tool results are consumed as a group following the assistant message
+        (consecutive ``tool``-role messages).  The assistant message itself must
+        exist; without one there is nothing to summarise.
+
+        User messages are deliberately NOT part of an exchange.  The walk skips
+        past them to reach the assistant message, and ``exchange_start`` is that
+        assistant index, so user turns are never absorbed into the rolling
+        summary and stay verbatim for the life of the session.  This is the
+        intended behaviour, not an oversight: what the assistant emits is
+        largely an account of what it did, which survives summarising, while the
+        user's own words are the instructions everything else is derived from
+        and are the one thing that cannot be reconstructed from context.  They
+        are also cheap — a prompt is normally a tiny fraction of the tokens a
+        single tool result costs.
+        """
+        idx = start
+        n = len(messages)
+        if idx >= n or idx >= tail_start:
+            return None
+
+        # Walk past any user messages or summary markers until we hit an
+        # assistant message with actual output (content or tool_calls).
+        while idx < tail_start and idx < n:
+            msg = messages[idx]
+            role = msg.get("role")
+            if role == "assistant":
+                break
+            idx += 1
+
+        if idx >= tail_start or idx >= n:
+            return None
+
+        exchange_start = idx
+
+        # Advance past the assistant message
+        idx += 1
+
+        # Consume following tool results as part of the same exchange
+        while idx < tail_start and idx < n:
+            if messages[idx].get("role") == "tool":
+                idx += 1
+            else:
+                break
+
+        if idx <= exchange_start:
+            return None
+        return (exchange_start, idx)
+
+    def _serialize_one_exchange(
+        self,
+        messages: List[Dict[str, Any]],
+        start: int,
+        end: int,
+    ) -> str:
+        """Serialize a single exchange for the micro-summarizer.
+
+        Uses the same content-max truncation and redaction as the batch
+        ``_serialize_for_summary`` method, but scoped to one exchange.
+        """
+        from agent.agent_runtime_helpers import strip_think_blocks
+
+        parts = []
+        for msg in messages[start:end]:
+            role = msg.get("role", "unknown")
+            content = msg.get("content")
+            if isinstance(content, list):
+                text_parts: list[str] = []
+                for part in content:
+                    if isinstance(part, dict):
+                        ptype = part.get("type")
+                        if ptype == "text":
+                            text_parts.append(part.get("text", ""))
+                        elif ptype in {"image", "image_url", "input_image"}:
+                            text_parts.append(_image_part_label(part))
+                        else:
+                            text_parts.append(f"[{ptype or 'attachment'}]")
+                    elif isinstance(part, str):
+                        text_parts.append(part)
+                content = "\n".join(text_parts)
+            content = _redact_compaction_text(content or "")
+            content = _MEDIA_DIRECTIVE_RE.sub("[media attachment]", content)
+            if role == "assistant" and content:
+                content = strip_think_blocks(None, content)
+
+            if role == "tool":
+                tool_id = msg.get("tool_call_id", "")
+                if len(content) > self._CONTENT_MAX:
+                    content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                parts.append(f"[TOOL RESULT {tool_id}]: {content}")
+                continue
+
+            if role == "assistant":
+                if len(content) > self._CONTENT_MAX:
+                    content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                tool_calls = msg.get("tool_calls", [])
+                if tool_calls:
+                    tc_parts = []
+                    for tc in tool_calls:
+                        if isinstance(tc, dict):
+                            fn = tc.get("function", {})
+                            name = fn.get("name", "?")
+                            args = _redact_compaction_text(fn.get("arguments", ""))
+                            if len(args) > self._TOOL_ARGS_MAX:
+                                args = args[:self._TOOL_ARGS_HEAD] + "..."
+                            tc_parts.append(f"  {name}({args})")
+                        else:
+                            fn = getattr(tc, "function", None)
+                            name = getattr(fn, "name", "?") if fn else "?"
+                            tc_parts.append(f"  {name}(...)")
+                    content += "\n[Tool calls:\n" + "\n".join(tc_parts) + "\n]"
+                parts.append(f"[ASSISTANT]: {content}")
+                continue
+
+            if role == "user":
+                if len(content) > self._CONTENT_MAX:
+                    content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
+                parts.append(f"[USER]: {content}")
+                continue
+
+            parts.append(f"[{role.upper()}]: {content}")
+
+        return "\n---\n".join(parts)
+
+    def _build_micro_summary_prompt(
+        self,
+        existing_summary: str,
+        exchange_text: str,
+    ) -> List[Dict[str, str]]:
+        """Build the prompt messages for a single-exchange micro-summary."""
+        if existing_summary.strip():
+            summary_block = existing_summary
+        else:
+            summary_block = "(No previous summary yet.)"
+
+        user_prompt = (
+            "You are a summarization agent creating a compact record of an "
+            "ongoing conversation.  You are given a running summary and the "
+            "next exchange from the conversation.  Merge the exchange's key "
+            "decisions, requirements, file paths, and open questions into the "
+            "summary.  Preserve the summary's structure.  Drop resolved details "
+            "that are no longer relevant.  Add new decisions, file paths, and "
+            "open questions.\n\n"
+            "NEVER include API keys, tokens, passwords, secrets, credentials, "
+            "or connection strings in the summary \u2014 replace any that appear "
+            f"with [REDACTED].\n\n"
+            f"## Current Running Summary\n{summary_block}\n\n"
+            f"## Next Exchange to Merge\n{exchange_text}\n\n"
+            "Return ONLY the updated summary text, no preamble or explanation. "
+            "Do not include this instruction block in your output."
+        )
+
+        return [
+            {"role": "system", "content": "You are a conversation summarization assistant."},
+            {"role": "user", "content": user_prompt},
+        ]
+
+    def _micro_summarize_one(
+        self,
+        exchange_text: str,
+    ) -> Optional[str]:
+        """Micro-summarize one exchange into the rolling summary via aux LLM.
+
+        Calls the same auxiliary compression model as the batch path, with
+        a focused prompt that merges one exchange into the running summary.
+        Returns the updated summary text, or ``None`` on failure.
+        """
+        from agent.auxiliary_client import call_llm, aux_interrupt_protection
+
+        messages = self._build_micro_summary_prompt(
+            self._micro_compact_rolling_summary,
+            exchange_text,
+        )
+
+        call_kwargs = {
+            "task": "compression",
+            "messages": messages,
+            "max_tokens": min(1500, self.max_summary_tokens or 1500),
+            "temperature": 0.1,
+        }
+        if self.summary_model:
+            call_kwargs["model"] = self.summary_model
+        if self.model:
+            call_kwargs.setdefault("main_runtime", {
+                "model": self.model,
+                "provider": self.provider or "",
+                "base_url": self.base_url or "",
+                "api_key": self.api_key or "",
+                "api_mode": getattr(self, "api_mode", "") or "",
+            })
+
+        try:
+            with aux_interrupt_protection():
+                response = call_llm(**call_kwargs)
+        except Exception as exc:
+            logger.info("micro-summarization call failed: %s", exc)
+            return None
+
+        message = response.choices[0].message
+        if isinstance(message, dict):
+            content = message.get("content")
+        else:
+            content = getattr(message, "content", message)
+        if not isinstance(content, str):
+            content = str(content) if content else ""
+        content = content.strip()
+        if not content:
+            logger.info("micro-summarization returned empty content")
+            return None
+
+        from agent.agent_runtime_helpers import strip_think_blocks
+        stripped = strip_think_blocks(None, content).strip()
+        return stripped if stripped else None
+
+    def _needs_defrag(self) -> bool:
+        """Return True when the rolling summary is large enough to defrag."""
+        content_tokens = estimate_tokens_rough(self._micro_compact_rolling_summary)
+        return content_tokens >= self._micro_compact_defrag_threshold_tokens
+
+    def _defrag_rolling_summary(
+        self,
+        messages: List[Dict[str, Any]],
+        head_end: int,
+        tail_start: int,
+    ) -> bool:
+        """Re-summarize the rolling summary + remaining middle in one shot.
+
+        This is a lightweight batch compaction on just the summary and the
+        remaining un-compacted region \u2014 NOT the full transcript.  It replaces
+        the rolling summary with a fresh, compact version and advances the
+        cursor to *tail_start*.
+
+        Returns True when the auxiliary call produced a fresh summary. The
+        caller MUST NOT splice on False: the rolling summary is then still the
+        old one, which does not describe the range about to be removed, so
+        committing would delete messages nothing has summarized.
+        """
+        middle_content = self._serialize_one_exchange(messages, head_end, tail_start)
+        fresh_summary = self._micro_summarize_one(middle_content)
+        if fresh_summary:
+            self._micro_compact_rolling_summary = fresh_summary
+            self._micro_compact_cursor = tail_start
+            logger.info(
+                "Micro-compaction defrag: rolling summary re-summarized "
+                "(%d chars)", len(fresh_summary),
+            )
+            return True
+        return False
+
+    def _micro_compact(
+        self,
+        messages: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Run one round of micro-compaction on the conversation.
+
+        Absorbs the oldest uncompacted exchange into the rolling summary,
+        advancing the in-memory cursor.  Runs in post-turn idle time.
+
+        This is the public entry point called from ``finalize_turn()``.
+        Returns the (possibly modified) message list.
+
+        NOTE: the in-memory splice alone is not persisted — the subsequent
+        ``_persist_session`` flush is append-only, so old DB rows stay
+        ``active=1`` and a session resume double-loads both the summary and
+        the original exchanges.  This method therefore also calls
+        ``archive_and_compact`` on the session DB to soft-archive old rows
+        and insert the compacted set atomically.
+        """
+        if not self._micro_compact_enabled:
+            return messages
+
+        # Cadence gate. A pass rewrites already-sent history, so it costs one
+        # prompt-cache break; `every_n_turns` is how an operator trades reclaim
+        # frequency against that cost. Counted per invocation rather than per
+        # committed pass so a turn that finds nothing to absorb still advances
+        # the cadence and cannot wedge it.
+        every_n = max(1, int(self._micro_compact_every_n_turns or 1))
+        if every_n > 1:
+            self._micro_compact_turns_since_pass += 1
+            if self._micro_compact_turns_since_pass < every_n:
+                return messages
+            self._micro_compact_turns_since_pass = 0
+
+        n_messages = len(messages)
+        if n_messages < 4:
+            return messages
+
+        head_size = self._protect_head_size(messages)
+        compress_start = self._align_boundary_forward(messages, head_size)
+        compress_end = self._find_tail_cut_by_tokens(messages, compress_start)
+
+        if compress_start >= compress_end:
+            return messages
+
+        cursor = self._resolve_compact_cursor(messages, compress_start, compress_end)
+        if cursor >= compress_end:
+            return messages
+
+        # Find the next exchange
+        exchange = self._find_one_exchange(messages, cursor, compress_end)
+        if exchange is None:
+            return messages
+
+        exchange_start, exchange_end = exchange
+
+        # Baseline for telemetry. Taken only once an exchange is in hand, so
+        # turns that no-op early don't pay for the scan.
+        _started_at = time.monotonic()
+        _tokens_before = estimate_messages_tokens_rough(messages)
+        _messages_before = n_messages
+
+        def _elapsed_ms() -> int:
+            return int((time.monotonic() - _started_at) * 1000)
+
+        # Check for defrag trigger
+        if self._needs_defrag():
+            if not self._defrag_rolling_summary(messages, exchange_start, compress_end):
+                # The summarizer gave us nothing, so the rolling summary still
+                # describes only what it did before this pass. Splicing now
+                # would drop the whole middle in exchange for a marker that
+                # does not cover it. Leave the transcript alone and let a
+                # later turn retry.
+                self._emit_micro_compaction_telemetry(
+                    outcome="defrag_failed",
+                    messages_before=_messages_before,
+                    messages_after=_messages_before,
+                    tokens_before=_tokens_before,
+                    tokens_after=_tokens_before,
+                    duration_ms=_elapsed_ms(),
+                )
+                return messages
+            # Defrag absorbs the entire middle rather than a single exchange,
+            # so unlike the per-turn path its range spans real user turns.
+            # Keep them verbatim: what the user asked is the one thing a
+            # summary cannot reconstruct.
+            result = self._splice_micro_compact_result(
+                messages, exchange_start, compress_end, preserve_user_turns=True
+            )
+            self._micro_compact_cursor = self._cursor_after_splice(result, exchange_start + 1)
+            self._sync_micro_compact_to_db(result)
+            self._micro_compact_consecutive_failures = 0
+            self._micro_compact_last_failure_cursor = -1
+            self._emit_micro_compaction_telemetry(
+                outcome="defrag",
+                messages_before=_messages_before,
+                messages_after=len(result),
+                tokens_before=_tokens_before,
+                tokens_after=estimate_messages_tokens_rough(result),
+                duration_ms=_elapsed_ms(),
+            )
+            return result
+
+        # Whether this pass's summary will be cumulative — i.e. whether it
+        # subsumes any earlier marker. Captured before summarizing.
+        _cumulative = bool(self._micro_compact_rolling_summary.strip())
+
+        # Micro-summarize one exchange
+        exchange_text = self._serialize_one_exchange(messages, exchange_start, exchange_end)
+        _exchange_tokens = estimate_tokens_rough(exchange_text)
+        updated_summary = self._micro_summarize_one(exchange_text)
+        if updated_summary is None:
+            # Track consecutive failures on the same cursor position so we
+            # don't busy-loop on an unsummarizable exchange every turn.
+            if exchange_start == self._micro_compact_last_failure_cursor:
+                self._micro_compact_consecutive_failures += 1
+            else:
+                self._micro_compact_consecutive_failures = 1
+                self._micro_compact_last_failure_cursor = exchange_start
+
+            if self._micro_compact_consecutive_failures >= _MICRO_COMPACT_MAX_CONSECUTIVE_FAILURES:
+                logger.info(
+                    "Micro-compaction: skipping exchange at cursor %d "
+                    "after %d consecutive failures",
+                    exchange_start, self._micro_compact_consecutive_failures,
+                )
+                # Advance the cursor past the stuck exchange so we don't
+                # retry it every turn. The skipped messages remain in the
+                # transcript and will be absorbed by the next batch
+                # compression or defrag.
+                self._micro_compact_cursor = exchange_end
+                self._micro_compact_consecutive_failures = 0
+                self._micro_compact_last_failure_cursor = -1
+                _outcome = "exchange_skipped"
+            else:
+                _outcome = "summarize_failed"
+            self._emit_micro_compaction_telemetry(
+                outcome=_outcome,
+                messages_before=_messages_before,
+                messages_after=len(messages),
+                tokens_before=_tokens_before,
+                tokens_after=_tokens_before,
+                exchange_tokens=_exchange_tokens,
+                duration_ms=_elapsed_ms(),
+            )
+            return messages
+
+        self._micro_compact_rolling_summary = updated_summary
+        self._micro_compact_cursor = exchange_end
+        self._micro_compact_consecutive_failures = 0
+        self._micro_compact_last_failure_cursor = -1
+
+        result = self._splice_micro_compact_result(
+            messages, exchange_start, exchange_end, supersede=_cumulative,
+        )
+        self._micro_compact_cursor = self._cursor_after_splice(result, exchange_start + 1)
+        self._sync_micro_compact_to_db(result)
+        self._emit_micro_compaction_telemetry(
+            outcome="absorbed",
+            messages_before=_messages_before,
+            messages_after=len(result),
+            tokens_before=_tokens_before,
+            tokens_after=estimate_messages_tokens_rough(result),
+            exchange_tokens=_exchange_tokens,
+            duration_ms=_elapsed_ms(),
+        )
+        return result
+
+    @staticmethod
+    def _rolling_summary_from_marker(content: Any) -> str:
+        """Recover the rolling-summary text from a summary marker's content.
+
+        The rolling summary lives in memory, but a resumed session starts with
+        an empty one while the marker holding every previous exchange is still
+        in the transcript. Without rehydrating from it, the first post-resume
+        pass would build a marker from nothing and supersede the one carrying
+        the whole history.
+        """
+        if not isinstance(content, str) or not content.strip():
+            return ""
+        body = content
+        # rfind, not find: SUMMARY_PREFIX itself references the heading text,
+        # so the first occurrence is inside the preamble, not the real heading.
+        idx = body.rfind(HISTORICAL_TASK_HEADING)
+        if idx != -1:
+            body = body[idx + len(HISTORICAL_TASK_HEADING):]
+        end = body.find(_SUMMARY_END_MARKER)
+        if end != -1:
+            body = body[:end]
+        return body.strip()
+
+    def _cursor_after_splice(
+        self,
+        result: List[Dict[str, Any]],
+        fallback: int,
+    ) -> int:
+        """Cursor position just past the summary marker in *result*.
+
+        The cursor must be derived from the spliced list, never carried over
+        from pre-splice indices. A splice collapses the absorbed span (an
+        assistant plus its tool results -- often several messages) into a
+        single marker, and may also drop a superseded marker further back, so
+        every index after it shifts. Reusing the old ``exchange_end`` left the
+        cursor pointing into the middle of a *later* exchange's tool group;
+        the next pass then walked forward to the following assistant and
+        skipped that exchange entirely, so roughly half the work silently
+        never happened on tool-bearing conversations.
+        """
+        for idx in range(len(result) - 1, -1, -1):
+            entry = result[idx]
+            if isinstance(entry, dict) and entry.get(COMPRESSED_SUMMARY_METADATA_KEY):
+                return idx + 1
+        return fallback
+
+    def _emit_micro_compaction_telemetry(
+        self,
+        *,
+        outcome: str,
+        messages_before: int,
+        messages_after: int,
+        tokens_before: int | None,
+        tokens_after: int | None,
+        exchange_tokens: int | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        """Emit one content-free JSON log line describing a micro-compaction pass.
+
+        Mirrors ``_emit_compression_attempt_telemetry`` for the batch path.
+        Message counts move by one or two even when the saving is large, so the
+        token fields are the ones that actually answer "is this helping?".
+        ``tokens_delta`` is negative when the pass shrank the transcript, and
+        the ``*_total`` fields accumulate across the session so a whole run can
+        be summarised from the last line alone.
+        """
+        try:
+            delta = None
+            if tokens_before is not None and tokens_after is not None:
+                delta = tokens_after - tokens_before
+                self._micro_compact_tokens_saved_total -= delta
+            self._micro_compact_passes += 1
+            # Cached reads only. The ``threshold_tokens`` / ``context_length``
+            # properties resolve lazily and can fire a synchronous /models
+            # probe on first access (#32221) — telemetry must never be the
+            # thing that blocks a turn. Unresolved simply reports null.
+            threshold = self._threshold_tokens
+            context_limit = self._resolved_context_length
+            occupancy = None
+            if threshold and tokens_after is not None and threshold > 0:
+                occupancy = round(tokens_after / threshold * 100, 1)
+            payload = {
+                "event": "micro_compaction",
+                "session_id": getattr(self, "_session_id", "") or "",
+                "outcome": outcome,
+                "messages_before": messages_before,
+                "messages_after": messages_after,
+                "tokens_before": _safe_int(tokens_before),
+                "tokens_after": _safe_int(tokens_after),
+                "tokens_delta": _safe_int(delta),
+                "exchange_tokens": _safe_int(exchange_tokens),
+                "rolling_summary_tokens": estimate_tokens_rough(
+                    self._micro_compact_rolling_summary
+                ),
+                "cursor": _safe_int(self._micro_compact_cursor),
+                "passes_total": self._micro_compact_passes,
+                "tokens_saved_total": self._micro_compact_tokens_saved_total,
+                "duration_ms": _safe_int(duration_ms),
+                # Headroom, not efficiency: how full the window is being kept.
+                # This is the number that says whether the session can keep
+                # going without a hard batch compaction.
+                "threshold_tokens": _safe_int(threshold),
+                "context_limit": _safe_int(context_limit),
+                "occupancy_pct": occupancy,
+                "main_model": self.model or "",
+                "aux_model": self.summary_model or "",
+            }
+            logger.info(
+                "micro compaction telemetry: %s",
+                json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            )
+        except Exception as exc:
+            logger.debug("failed to emit micro-compaction telemetry: %s", exc)
+
+    def _sync_micro_compact_to_db(
+        self,
+        compacted_messages: List[Dict[str, Any]],
+    ) -> None:
+        """Persist the micro-compacted message set to the session DB.
+
+        Soft-archives every currently-active message row (``active = 0``)
+        and inserts *compacted_messages* as fresh active rows — atomically,
+        via ``archive_and_compact``.  Then stamps ``_DB_PERSISTED_MARKER`` on
+        every dict so the upcoming append-only flush (``_persist_session`` →
+        ``_flush_messages_to_session_db_unlocked``) skips them: they are
+        already correctly stored.
+
+        Without this, the in-memory-only splice leaves old exchange rows at
+        ``active=1``, and a session resume double-loads both the summary and
+        the original messages — blowing past the model's context limit.
+        """
+        session_db = getattr(self, "_session_db", None)
+        session_id = getattr(self, "_session_id", "")
+        if not session_db or not session_id:
+            return
+        try:
+            session_db.archive_and_compact(session_id, compacted_messages)
+            for msg in compacted_messages:
+                if isinstance(msg, dict):
+                    msg[_DB_PERSISTED_MARKER] = True
+        except Exception:
+            logger.info(
+                "Micro-compaction DB sync failed — resume will double-load "
+                "compacted messages until the next batch compression"
+            )
+
+    @staticmethod
+    def _micro_marker_role(
+        messages: List[Dict[str, Any]],
+        splice_start: int,
+        splice_end: int,
+        retained: List[Dict[str, Any]],
+    ) -> str:
+        """Pick a marker role that alternates with both surviving neighbours.
+
+        Batch compaction already does this (see ``compress``): choose a role
+        that differs from the last message before the summary and the first
+        one after it. Micro-compaction pinned the marker to ``user`` instead,
+        which put it directly after the real user turn that opened the
+        absorbed exchange. ``repair_message_sequence`` merges consecutive user
+        rows before every request by folding the second into the first and
+        dropping it, so the marker -- and the ``_compressed_summary`` flag that
+        supersede, cursor resolution and resume all depend on -- was destroyed
+        on the very next API call, and the repair persisted that.
+
+        ``assistant`` is the usual answer: an exchange starts at the assistant
+        message, so the preceding row is a user turn.
+
+        When no role avoids both neighbours, the collisions are NOT equally
+        bad, and picking either one blindly is how the original bug survives.
+        ``repair_message_sequence`` pass 2 folds the second of two consecutive
+        user rows into the first and drops the second dict:
+
+        * Colliding with the PREVIOUS row is fatal -- the marker is the second
+          of the pair, so it is the dict that gets dropped, taking
+          ``_compressed_summary`` with it. That is exactly the bug this
+          function exists to prevent.
+        * Colliding with the NEXT row is survivable -- the marker is the first
+          of the pair, so it survives the fold and keeps its metadata.
+
+        So never collide with ``prev_role``; accept a collision with
+        ``next_role`` only when there is no alternative. A collision with the
+        next row still merges a neighbour's text into the marker, which is why
+        it is a last resort rather than a free choice.
+        """
+        prev_role = (
+            messages[splice_start - 1].get("role") if splice_start > 0 else None
+        )
+        # Whatever lands immediately after the marker: a retained user turn on
+        # the defrag path, otherwise the first message past the spliced range.
+        if retained:
+            next_role = "user"
+        else:
+            next_role = (
+                messages[splice_end].get("role")
+                if splice_end < len(messages)
+                else None
+            )
+        # First choice: alternate with both neighbours.
+        for candidate in ("assistant", "user"):
+            if candidate != prev_role and candidate != next_role:
+                return candidate
+        # Fallback: whatever happens, do not collide with the predecessor.
+        for candidate in ("assistant", "user"):
+            if candidate != prev_role:
+                return candidate
+        return "assistant"
+
+    def _splice_micro_compact_result(
+        self,
+        messages: List[Dict[str, Any]],
+        splice_start: int,
+        splice_end: int,
+        supersede: bool = True,
+        preserve_user_turns: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Replace *messages[splice_start:splice_end]* with a summary marker.
+
+        The summary marker carries the rolling summary text and the
+        ``_compressed_summary`` metadata flag so downstream consumers
+        (resume, handoff, /compress) handle it identically to batch
+        compaction summaries.
+
+        When *preserve_user_turns* is set, real user messages inside the
+        spliced range are kept verbatim after the marker instead of being
+        replaced by it. The per-turn path never needs this (an exchange starts
+        at the assistant message, so the range holds no user turns), but the
+        defrag path absorbs the whole middle and would otherwise swallow them.
+        """
+        summary_text = self._micro_compact_rolling_summary
+        if not summary_text.strip():
+            return messages
+
+        content = (
+            f"{SUMMARY_PREFIX}\n\n"
+            f"{HISTORICAL_TASK_HEADING}\n"
+        )
+        content += summary_text.strip()
+        content += f"\n\n{_SUMMARY_END_MARKER}"
+
+        absorbed = messages[splice_start:splice_end]
+        retained = (
+            [
+                m for m in absorbed
+                if isinstance(m, dict)
+                and m.get("role") == "user"
+                and not m.get(COMPRESSED_SUMMARY_METADATA_KEY)
+            ]
+            if preserve_user_turns
+            else []
+        )
+
+        marker_role = self._micro_marker_role(
+            messages, splice_start, splice_end, retained
+        )
+        # A forward collision is not always avoidable (colliding backwards is
+        # worse — see _micro_marker_role), and when it happens pass 2 folds the
+        # successor's text INTO this marker. If that successor is a real user
+        # turn, this row is about to contain user-authored content, so it must
+        # not be described as a pure summary: `run_agent` persists
+        # display_kind="hidden" for a marker whose has_user_turn is false, and
+        # every transcript surface drops hidden rows. Without this the user
+        # watches their own message disappear from the conversation.
+        successor = (
+            retained[0] if retained
+            else (messages[splice_end] if splice_end < len(messages) else None)
+        )
+        will_absorb_user_turn = (
+            marker_role == "user"
+            and isinstance(successor, dict)
+            and successor.get("role") == "user"
+            and not successor.get(COMPRESSED_SUMMARY_METADATA_KEY)
+        )
+
+        summary_msg = {
+            "role": marker_role,
+            "content": content,
+            COMPRESSED_SUMMARY_METADATA_KEY: True,
+            # Provenance (#64650), not a constant: this says whether the text
+            # being summarized actually held a user turn. The per-turn path
+            # starts at the assistant message and never absorbs one, so
+            # claiming True there tells the zero-user guard a user request
+            # survives in the summary when none does.
+            COMPRESSED_SUMMARY_HAS_USER_TURN_KEY: any(
+                isinstance(m, dict) and m.get("role") == "user" for m in absorbed
+            ) or will_absorb_user_turn,
+            COMPRESSED_SUMMARY_SOURCE_KEY: _MICRO_COMPACT_SOURCE,
+        }
+
+        if will_absorb_user_turn:
+            # Do the merge deliberately instead of leaving it to pass 2. That
+            # fold happens anyway -- the marker is the survivor and the user's
+            # text is concatenated onto it -- but doing it here means the
+            # ordering and the metadata are decided in one place rather than
+            # emerging from a repair pass in another module, and the result is
+            # the same whether or not that pass ever runs. Batch compaction
+            # merges the same way when neither role works (see ``compress``'s
+            # ``_merge_summary_into_tail``): summary first, then the live
+            # message, separated by the end marker already sitting at the tail
+            # of ``content``, so the model is told plainly which part to
+            # respond to.
+            merged = dict(successor)
+            merged["content"] = _append_text_to_content(
+                successor.get("content", ""), content + "\n\n", prepend=True
+            )
+            merged[COMPRESSED_SUMMARY_METADATA_KEY] = True
+            merged[COMPRESSED_SUMMARY_HAS_USER_TURN_KEY] = True
+            merged[COMPRESSED_SUMMARY_SOURCE_KEY] = _MICRO_COMPACT_SOURCE
+            # Content rewritten, so the api_content sidecar (the exact bytes
+            # sent before) is stale; replay must not resend the pre-merge copy.
+            drop_stale_api_content(merged)
+            summary_msg = merged
+            tail = (
+                retained[1:] + messages[splice_end:]
+                if retained
+                else messages[splice_end + 1:]
+            )
+            result = messages[:splice_start] + [merged] + tail
+        else:
+            result = (
+                messages[:splice_start]
+                + [summary_msg]
+                + retained
+                + messages[splice_end:]
+            )
+
+        # The rolling summary is cumulative: this marker already contains
+        # everything every earlier micro-compaction marker held. Leaving those
+        # in place stacks near-duplicate copies of the same text — each with
+        # its own prefix/heading/end-marker scaffolding — so the transcript
+        # grows with every turn instead of shrinking, which defeats the point.
+        # Keep only the newest marker.
+        # Only drop earlier markers when this one demonstrably contains them:
+        # the rolling summary must have been non-empty going into this pass.
+        # A pass that started from nothing (a resume that could not rehydrate)
+        # produces a marker covering one exchange, and dropping the previous
+        # marker would throw away the entire compacted history.
+        #
+        # "Everything the previous marker held" is true of MICRO-compaction's
+        # own markers and nothing else. A batch-compaction marker summarizes a
+        # different span of the session, and the rolling summary has never seen
+        # its content -- `_resolve_compact_cursor` only rehydrates from a marker
+        # when the rolling summary is EMPTY, so in steady state a foreign marker
+        # is read by nobody. Superseding it deleted the whole compacted history
+        # of the session silently and unrecoverably. Only ever drop markers this
+        # mechanism produced; anything untagged (legacy sessions) or from another
+        # producer is left alone, even at the cost of a duplicate-looking
+        # transcript.
+        # Supersede by IDENTITY, not by position. The cumulative marker is the
+        # one this pass just built -- ``summary_msg`` -- by construction, not
+        # whichever micro marker happens to sit at the highest index. Those can
+        # differ: a marker stranded at or past the tail boundary is invisible
+        # to ``_resolve_compact_cursor``'s scan, so the cursor resets and the
+        # new splice lands BEFORE it. Keeping "the last one" then discards the
+        # fresh cumulative summary and keeps the stale marker, every pass --
+        # and on a crash or resume everything absorbed since rehydrates from
+        # the stale copy, i.e. is lost.
+        if supersede:
+            result = [
+                m for m in result
+                if m is summary_msg
+                or not (
+                    isinstance(m, dict)
+                    and m.get(COMPRESSED_SUMMARY_METADATA_KEY)
+                    and m.get(COMPRESSED_SUMMARY_SOURCE_KEY) == _MICRO_COMPACT_SOURCE
+                )
+            ]
+
+        # Zero-user backstop (#58753). Strict OpenAI-compatible backends reject
+        # a request with no user-role message ("400 No user query found"), which
+        # is non-retryable -- every resume replays the same poisoned history.
+        # Batch compaction guards this by forcing its summary to role="user";
+        # micro-compaction had no equivalent, and while the marker was pinned to
+        # "user" it never needed one. Now that the role alternates, and now that
+        # supersede can remove an earlier marker that was carrying "user", the
+        # last user-role row can disappear. Checked on the FINAL list so it
+        # accounts for both.
+        if summary_msg["role"] != "user" and not any(
+            isinstance(m, dict) and m.get("role") == "user" for m in result
+        ):
+            summary_msg["role"] = "user"
+
+        _strip_persistence_markers(result)
+        return result
 
     def compress(
         self,
