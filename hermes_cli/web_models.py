@@ -595,6 +595,16 @@ class ProfileModelUpdate(BaseModel):
     model: str
 
 
+class ProfileReasoningUpdate(BaseModel):
+    effort: str = ""
+
+
+class ProfileSettingsUpdate(BaseModel):
+    provider: str
+    model: str
+    effort: str
+
+
 class ProfileDescribeAuto(BaseModel):
     overwrite: bool = False
 
