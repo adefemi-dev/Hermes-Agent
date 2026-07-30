@@ -13,6 +13,11 @@ import { selectableCardClass } from '@/lib/selectable-card'
 import { normalize } from '@/lib/text'
 import { cn } from '@/lib/utils'
 import { $backdrop, setBackdrop } from '@/store/backdrop'
+import {
+  $conversationFontSize,
+  CONVERSATION_FONT_SIZE_PRESETS,
+  setConversationFontSize
+} from '@/store/conversation-font-size'
 import { $embedAllowed, $embedMode, clearEmbedAllowed, type EmbedMode, setEmbedMode } from '@/store/embed-consent'
 import { $activeGatewayProfile, $profiles, normalizeProfileKey } from '@/store/profile'
 import { $reactionsEnabled, setReactionsEnabled } from '@/store/reactions-enabled'
@@ -71,11 +76,15 @@ function ThemePreview({ name, mode }: { name: string; mode: 'light' | 'dark' }) 
 // presets highlights nothing, and the row description keeps showing the
 // exact current percent.
 const UI_SCALE_PRESETS = ['90', '100', '110', '125', '150', '175'] as const
-
 type UiScalePreset = (typeof UI_SCALE_PRESETS)[number]
+type ConversationFontSizePreset = (typeof CONVERSATION_FONT_SIZE_PRESETS)[number]
 
 function matchUiScalePreset(percent: number): UiScalePreset | null {
   return UI_SCALE_PRESETS.find(preset => Number(preset) === percent) ?? null
+}
+
+function matchConversationFontSizePreset(size: number): ConversationFontSizePreset {
+  return CONVERSATION_FONT_SIZE_PRESETS.find(preset => Number(preset) === size) ?? CONVERSATION_FONT_SIZE_PRESETS[0]
 }
 
 function useDebounced<T>(value: T, delayMs: number): T {
@@ -248,6 +257,7 @@ export function AppearanceSettings() {
   const { themeName, mode, resolvedMode, availableThemes, setTheme, setMode } = useTheme()
   const toolViewMode = useStore($toolViewMode)
   const zoomPercent = useStore($zoomPercent)
+  const conversationFontSize = useStore($conversationFontSize)
   const embedMode = useStore($embedMode)
   const embedAllowed = useStore($embedAllowed)
   const translucency = useStore($translucency)
@@ -297,6 +307,11 @@ export function AppearanceSettings() {
   ] as const satisfies readonly { id: EmbedMode; label: string }[]
 
   const uiScaleOptions = UI_SCALE_PRESETS.map(preset => ({ id: preset, label: `${preset}%` }))
+
+  const conversationFontSizeOptions = CONVERSATION_FONT_SIZE_PRESETS.map(preset => ({
+    id: preset,
+    label: `${preset}px`
+  }))
 
   const matchedScalePreset = matchUiScalePreset(zoomPercent)
 
@@ -428,6 +443,21 @@ export function AppearanceSettings() {
             }
             description={a.uiScaleDesc(zoomPercent)}
             title={a.uiScaleTitle}
+          />
+
+          <ListRow
+            action={
+              <SegmentedControl
+                onChange={id => {
+                  triggerHaptic('selection')
+                  setConversationFontSize(Number(id))
+                }}
+                options={conversationFontSizeOptions}
+                value={matchConversationFontSizePreset(conversationFontSize)}
+              />
+            }
+            description={a.conversationFontSizeDesc(conversationFontSize)}
+            title={a.conversationFontSizeTitle}
           />
 
           <ListRow
