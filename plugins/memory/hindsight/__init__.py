@@ -324,12 +324,30 @@ RECALL_SCHEMA = {
     "name": "hindsight_recall",
     "description": (
         "Search long-term memory. Returns memories ranked by relevance using "
-        "semantic search, keyword matching, entity graph traversal, and reranking."
+        "semantic search, keyword matching, entity graph traversal, and reranking.\n\n"
+        "Each result includes an id=... prefix so the target can be passed to "
+        "hindsight_invalidate. Use the optional `types` parameter to recall "
+        "world/experience facts (curatable) instead of the default observations.\n\n"
+        "FACT TYPES: observation (consolidated summaries), world (external "
+        "knowledge), experience (agent's own actions). Only world/experience "
+        "facts can be invalidated."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "What to search for."},
+            "types": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": ["world", "experience", "observation"],
+                },
+                "description": (
+                    "Fact types to recall. Overrides the configured default "
+                    "for this single call. Use ['world','experience'] when "
+                    "looking for facts to invalidate. Omit to use defaults."
+                ),
+            },
         },
         "required": ["query"],
     },
@@ -347,6 +365,49 @@ REFLECT_SCHEMA = {
             "query": {"type": "string", "description": "The question to reflect on."},
         },
         "required": ["query"],
+    },
+}
+
+INVALIDATE_SCHEMA = {
+    "name": "hindsight_invalidate",
+    "description": (
+        "Invalidate (soft-delete) or restore a stored memory, or search for "
+        "invalidated memories to restore. "
+        "Invalidated memories are excluded from recall, consolidation, "
+        "and graph maintenance, but kept for audit — fully reversible. "
+        "Only world/experience facts can be invalidated; observations are derived.\n\n"
+        "TWO MODES (one of memory_id or query is required):\n"
+        "1. Mutation: provide memory_id to invalidate or restore a specific memory.\n"
+        "2. Discovery: provide query to search for previously-invalidated memories.\n\n"
+        "WORKFLOW: use query mode to find invalidated memories and their IDs, "
+        "then call again with memory_id + restore=true to restore."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": (
+                    "Search term to find invalidated (soft-deleted) memories for "
+                    "potential restore. Returns matching memories with their full IDs. "
+                    "Use this when you need to find and restore a previously-invalidated "
+                    "memory but don't know its ID. Mutually exclusive with memory_id."
+                ),
+            },
+            "memory_id": {
+                "type": "string",
+                "description": "Full memory ID from hindsight_recall or query results. Required for mutation mode."
+            },
+            "reason": {
+                "type": "string",
+                "description": "Why this memory is being invalidated (for audit trail)."
+            },
+            "restore": {
+                "type": "boolean",
+                "default": False,
+                "description": "Set true to RESTORE a previously invalidated memory to valid."
+            },
+        },
     },
 }
 
@@ -1704,7 +1765,7 @@ class HindsightMemoryProvider(MemoryProvider):
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         if self._memory_mode == "context":
             return []
-        return [RETAIN_SCHEMA, RECALL_SCHEMA, REFLECT_SCHEMA]
+        return [RETAIN_SCHEMA, RECALL_SCHEMA, REFLECT_SCHEMA, INVALIDATE_SCHEMA]
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         if tool_name == "hindsight_retain":
@@ -1744,8 +1805,12 @@ class HindsightMemoryProvider(MemoryProvider):
                 if self._recall_tags:
                     recall_kwargs["tags"] = self._recall_tags
                     recall_kwargs["tags_match"] = self._recall_tags_match
-                if self._recall_types:
-                    recall_kwargs["types"] = self._recall_types
+                # Agent-provided `types` param overrides the configured default
+                # for this single call. Omit → fall back to self._recall_types.
+                caller_types = args.get("types")
+                effective_types = caller_types if caller_types else self._recall_types
+                if effective_types:
+                    recall_kwargs["types"] = effective_types
                 logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s",
                              self._bank_id, len(query), self._budget)
                 resp = self._run_hindsight_operation(lambda client: client.arecall(**recall_kwargs))
@@ -1753,7 +1818,13 @@ class HindsightMemoryProvider(MemoryProvider):
                 logger.debug("Tool hindsight_recall: %d results", num_results)
                 if not resp.results:
                     return json.dumps({"result": "No relevant memories found."})
-                lines = [f"{i}. {r.text}" for i, r in enumerate(resp.results, 1)]
+                lines = []
+                for i, r in enumerate(resp.results, 1):
+                    sid = getattr(r, "id", None)
+                    sid_str = sid if sid else "?"
+                    state = getattr(r, "state", None)
+                    flag = " [INVALIDATED]" if state == "invalidated" else ""
+                    lines.append(f"{i}. id={sid_str} {r.text}{flag}")
                 return json.dumps({"result": "\n".join(lines)})
             except Exception as e:
                 logger.warning("hindsight_recall failed: %s", e, exc_info=True)
@@ -1777,7 +1848,157 @@ class HindsightMemoryProvider(MemoryProvider):
                 logger.warning("hindsight_reflect failed: %s", e, exc_info=True)
                 return tool_error(f"Failed to reflect: {e}")
 
+        elif tool_name == "hindsight_invalidate":
+            memory_id = args.get("memory_id", "")
+            query = args.get("query", "")
+
+            # —— Discovery mode: search for invalidated memories ——
+            if query:
+                if memory_id:
+                    return tool_error("Provide query or memory_id, not both")
+                try:
+                    results = self._http_list_invalidated(query)
+                    if not results:
+                        return json.dumps({
+                            "result": "No invalidated memories match that query."
+                        })
+                    lines = []
+                    for r in results:
+                        sid = r.get("id", "?")
+                        text = r.get("content", "") or r.get("text", "")
+                        lines.append(f"id={sid} {text}")
+                    return json.dumps({
+                        "result": "\n".join(lines),
+                        "ids": [r.get("id") for r in results],
+                    })
+                except Exception as e:
+                    logger.warning(
+                        "hindsight_invalidate query failed: %s", e, exc_info=True,
+                    )
+                    return tool_error(f"Failed to search invalidated memories: {e}")
+
+            # —— Mutation mode ——
+            if not memory_id:
+                return tool_error("Provide query to search or memory_id to mutate")
+            state = "valid" if args.get("restore", False) else "invalidated"
+            reason = args.get("reason", "")
+
+            try:
+                UpdateMemoryRequest = self._try_import_update_memory_request()
+                if UpdateMemoryRequest is not None:
+                    # —— SDK >= 0.8.4 path ——
+                    req = UpdateMemoryRequest(state=state)
+                    if reason:
+                        req.reason = reason
+                    self._run_hindsight_operation(
+                        lambda client: client.memory.update_memory(
+                            bank_id=self._bank_id,
+                            memory_id=memory_id,
+                            update_memory_request=req,
+                        )
+                    )
+                else:
+                    # —— HTTP fallback (SDK < 0.8.4) ——
+                    self._http_patch_memory(memory_id, state, reason=reason or None)
+
+                action = "restored" if state == "valid" else "invalidated"
+                return json.dumps({"result": f"Memory {memory_id} {action}."})
+            except Exception as e:
+                logger.warning("hindsight_invalidate failed: %s", e, exc_info=True)
+                return tool_error(f"Failed to curate memory: {e}")
+
         return tool_error(f"Unknown tool: {tool_name}")
+
+    @staticmethod
+    def _try_import_update_memory_request():
+        """Return UpdateMemoryRequest class, or None if SDK < 0.8.x.
+
+        Uses a lazy import guard so the plugin continues to work with
+        hindsight-client 0.6.1 — the caller falls back to an HTTP PATCH.
+        """
+        try:
+            from hindsight_client_api.models.update_memory_request import (  # noqa: PLC0415
+                UpdateMemoryRequest,
+            )
+            return UpdateMemoryRequest
+        except ImportError:
+            return None
+
+    def _http_patch_memory(self, memory_id: str, state: str, *,
+                           reason: str | None = None):
+        """PATCH /v1/default/banks/{bank_id}/memories/{memory_id}.
+
+        Direct HTTP fallback for SDK versions that don't expose
+        MemoryApi.update_memory (available from 0.8.x onward).
+
+        Raises RuntimeError on HTTP errors.
+        """
+        import urllib.error       # noqa: PLC0415
+        import urllib.request     # noqa: PLC0415
+
+        url = (
+            f"{self._api_url.rstrip('/')}"
+            f"/v1/default/banks/{self._bank_id}/memories/{memory_id}"
+        )
+        body = {"state": state}
+        if reason:
+            body["reason"] = reason
+        data = json.dumps(body).encode("utf-8")
+
+        req = urllib.request.Request(
+            url, data=data, method="PATCH",
+            headers={"Content-Type": "application/json"},
+        )
+        if self._api_key:
+            req.add_header("Authorization", f"Bearer {self._api_key}")
+
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+                resp.read()  # consume — 200 returns empty body
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            raise RuntimeError(f"HTTP {e.code}: {body[:300]}") from None
+
+    def _http_list_invalidated(self, query: str):
+        """GET /v1/default/banks/{bank_id}/memories?state=invalidated.
+
+        Retrieves invalidated memories and filters by substring match
+        against *query* on content/text fields. Returns a list of
+        ``{id, content, text}`` dicts, or empty when nothing matches.
+        """
+        import urllib.error
+        import urllib.request
+
+        url = (
+            f"{self._api_url.rstrip('/')}"
+            f"/v1/default/banks/{self._bank_id}/memories"
+            f"?state=invalidated&limit=50"
+        )
+        req = urllib.request.Request(url, headers={})
+        if self._api_key:
+            req.add_header("Authorization", f"Bearer {self._api_key}")
+
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body_raw = e.read().decode(errors="replace")
+            raise RuntimeError(f"HTTP {e.code}: {body_raw[:300]}") from None
+
+        items = body if isinstance(body, list) else body.get("memories", [])
+        query_lower = query.lower()
+        matched = []
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            content = (m.get("content") or m.get("text") or "").lower()
+            if query_lower in content:
+                matched.append({
+                    "id": m.get("id", "?"),
+                    "content": m.get("content", ""),
+                    "text": m.get("text", ""),
+                })
+        return matched
 
     def on_session_switch(
         self,
