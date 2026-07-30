@@ -1333,6 +1333,15 @@ def _send_media_via_adapter(
 
     from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
 
+    # Docker terminal backend writes inside the container; remap container
+    # paths to host equivalents before the host-side filter runs. ``job["id"]``
+    # is the same task_id run_job() now passes into agent.run_conversation()
+    # (#64889), so this resolves the run's own Docker environment directly
+    # instead of degrading to mount-table-only / single-Docker-environment-only
+    # translation.
+    media_files = BasePlatformAdapter.translate_docker_media_paths(
+        media_files, task_id=str(job.get("id") or "") or None
+    )
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
 
     for media_path, _is_voice in media_files:
@@ -1507,9 +1516,14 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
     else:
         delivery_content = content
 
-    # Extract MEDIA: tags so attachments are forwarded as files, not raw text
+    # Extract MEDIA: tags so attachments are forwarded as files, not raw text.
+    # Docker terminal backend writes inside the container; remap container
+    # paths to host equivalents before the host-side filter runs. Degrades to
+    # mount-table-only / single-Docker-environment-only — see the sibling call
+    # in _send_media_via_adapter above and NousResearch/hermes-agent#64889.
     from gateway.platforms.base import BasePlatformAdapter
     media_files, cleaned_delivery_content = BasePlatformAdapter.extract_media(delivery_content)
+    media_files = BasePlatformAdapter.translate_docker_media_paths(media_files)
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
 
     # Resolve the delivery-mirror gate ONCE (default off). When on, each
@@ -3566,7 +3580,13 @@ def run_job(
         # env passthrough registrations) when the cron run hops into the worker
         # thread used for inactivity timeout monitoring.
         _cron_context = contextvars.copy_context()
-        _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
+        # A deterministic task_id (the job's own id, not a random one) lets
+        # this run's own Docker terminal environment be looked up directly by
+        # _send_media_via_adapter below instead of degrading to
+        # mount-table-only, single-environment translation (#64889).
+        _cron_future = _cron_pool.submit(
+            _cron_context.run, agent.run_conversation, prompt, task_id=str(job_id)
+        )
         _inactivity_timeout = False
         try:
             if _cron_inactivity_limit is None:
