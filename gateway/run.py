@@ -15787,6 +15787,63 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             except Exception as e:
                 logger.warning("[Gateway] Failed to auto-load skill(s) %s: %s", _skill_names, e)
 
+        # ── message:pre_route — hook-driven session redirect ──────────
+        # Fires after all session resolution (get_or_create, delegation
+        # pinning, topic tip-walk, auto-reset) is complete but BEFORE the
+        # turn-lease is claimed.  Hooks may return
+        #   {"decision": "switch_session", "session_id": "<id>"}
+        # to redirect this turn to a different session/worker profile.
+        _pre_route_ctx = {
+            "platform": source.platform.value if hasattr(source.platform, "value") else str(source.platform),
+            "user_id": str(source.user_id),
+            "chat_id": str(source.chat_id),
+            "thread_id": str(source.thread_id) if source.thread_id else None,
+            "chat_type": source.chat_type or "",
+            "session_id": session_entry.session_id,
+            "session_key": session_key,
+            "message": event.text or "",
+        }
+        try:
+            _pre_route_results = await self.hooks.emit_collect("message:pre_route", _pre_route_ctx)
+        except Exception:
+            logger.warning("message:pre_route hook emit failed", exc_info=True)
+            _pre_route_results = []
+        for _pr in _pre_route_results:
+            if not isinstance(_pr, dict):
+                continue
+            if _pr.get("decision") == "switch_session" and _pr.get("session_id"):
+                _target_id = str(_pr["session_id"])
+                if _target_id != session_entry.session_id:
+                    _switched = await self._async_session_store.switch_session(
+                        session_key, _target_id
+                    )
+                    if _switched:
+                        session_entry = _switched
+                break
+
+        # ── Agent-cache isolation limitation (pre-route hooks) ────────
+        # NOTE: build_session_context() and _set_session_env() (above, at
+        # the "Build session context" block) run BEFORE this pre-route hook
+        # fires, so the session context and tool-session environment are
+        # already stamped with the *original* session_entry.  Swapping
+        # session_entry here via switch_session updates the session for
+        # history loading and transcript writes but does NOT evict the
+        # cached AIAgent from _agent_cache — the agent carries the old
+        # session's system-prompt and context_prompt, and will be reused
+        # on the next turn for the new session key.
+        #
+        # For comparison, /resume (slash_commands.py:4430-4442) calls
+        # switch_session *then* immediately builds a fresh turn context,
+        # so it never reuses a stale cached agent.
+        #
+        # Full agent-cache isolation for hook-driven switches would require
+        # moving this emit_collect block (or the build_session_context call)
+        # to an earlier point in the flow, which is a larger gateway
+        # restructuring out of scope for this PR.  Hooks that need true
+        # session isolation (separate system prompts per worker profile)
+        # should use separate routing keys so each key gets its own cache
+        # slot, rather than relying on same-key session swaps.
+
         # ── Turn lease (#64934) ────────────────────────────────────────
         # Session resolution is FINAL here (get_or_create → async-delegation
         # pinning → topic tip-walk switch_session are all above). Serialize
