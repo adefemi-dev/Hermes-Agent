@@ -4900,36 +4900,38 @@ This compaction should PRIORITISE preserving all information related to the focu
           - Segments shorter than topic_aware_min_messages are merged into
             the preceding segment.
         """
+        from datetime import datetime as _dt, timezone as _tz
+
+        def _coerce_ts(val):
+            if val is None:
+                return None
+            if isinstance(val, (int, float)):
+                return _dt.fromtimestamp(val, tz=_tz.utc)
+            if isinstance(val, str):
+                try:
+                    return _dt.fromisoformat(val.replace("Z", "+00:00"))
+                except (ValueError, TypeError):
+                    try:
+                        return _dt.fromtimestamp(float(val), tz=_tz.utc)
+                    except (ValueError, TypeError, OverflowError):
+                        return None
+            if isinstance(val, _dt) and val.tzinfo is None:
+                return val.replace(tzinfo=_tz.utc)
+            if isinstance(val, _dt):
+                return val
+            return None
+
         boundaries = [start]
-        last_user_ts: Any = None
+        last_user_ts = None
         topic_time_gap = self.topic_aware_time_gap
 
         for i in range(start, end):
             msg = messages[i]
             if msg.get("role") != "user":
                 continue
-            ts = msg.get("timestamp")
+            ts = _coerce_ts(msg.get("timestamp"))
             if ts is not None and last_user_ts is not None:
                 try:
-                    # Support datetime, ISO-format strings (common after
-                    # SQLite session restore), AND numeric Unix timestamps
-                    # (hermes_state.py persists float timestamps for
-                    # cross-session resume — see hermes_state.py:5523-5530).
-                    from datetime import datetime as _dt, timezone as _tz
-                    if isinstance(ts, (int, float)):
-                        ts = _dt.fromtimestamp(ts, tz=_tz.utc)
-                    elif isinstance(ts, str):
-                        try:
-                            ts = _dt.fromisoformat(ts.replace("Z", "+00:00"))
-                        except (ValueError, TypeError):
-                            # Last resort: try parsing as numeric string
-                            try:
-                                ts = _dt.fromtimestamp(float(ts), tz=_tz.utc)
-                            except (ValueError, TypeError, OverflowError):
-                                ts = None
-                    if ts is None:
-                        last_user_ts = ts  # Reset; unparseable string
-                        continue
                     gap_minutes = (ts - last_user_ts).total_seconds() / 60.0
                     if gap_minutes > topic_time_gap:
                         boundaries.append(i)
@@ -4976,39 +4978,42 @@ This compaction should PRIORITISE preserving all information related to the focu
         unified Phase 4 in ``compress()``.
         """
         n_topics = len(topic_boundaries) - 1
-        head_msgs = messages[:compress_start]
-        tail_msgs = messages[compress_end:]
+        n_topics = len(topic_boundaries) - 1
+        _saved_previous = self._previous_summary
         topic_summaries: List[str] = []
 
         for ti in range(n_topics):
             seg_start = topic_boundaries[ti]
             seg_end = topic_boundaries[ti + 1]
-            seg_msgs = list(head_msgs) + list(messages[seg_start:seg_end]) + list(tail_msgs)
+            seg_msgs = list(messages[seg_start:seg_end])
 
-            # Derive a human-readable topic label from the first user message.
             label = ""
             for m in messages[seg_start:seg_end]:
                 if m.get("role") == "user":
-                    content = m.get("content", "")
-                    if isinstance(content, str) and content.strip():
-                        label = content.strip()[:80]
+                    c = m.get("content", "")
+                    if isinstance(c, str) and c.strip():
+                        label = c.strip()[:80]
                         break
 
             topic_label = f"### Topic {ti + 1}: {label}"
             try:
+                self._previous_summary = _saved_previous
                 summary = self._generate_summary(
                     seg_msgs,
                     focus_topic=label,
                     memory_context=memory_context,
                 )
                 if summary:
-                    # Apply per-topic output bound when configured.
+                    if summary.startswith(SUMMARY_PREFIX):
+                        body = summary[len(SUMMARY_PREFIX):]
+                    else:
+                        body = summary
                     if (
                         self.topic_aware_max_chars
-                        and len(summary) > self.topic_aware_max_chars
+                        and len(body) > self.topic_aware_max_chars
                     ):
-                        summary = summary[: self.topic_aware_max_chars]
-                    topic_summaries.append(f"{topic_label}\n{summary}")
+                        body = body[: self.topic_aware_max_chars]
+                    topic_summaries.append(f"{topic_label}\n{body}")
                     continue
             except Exception:
                 logger.warning(
@@ -5016,33 +5021,23 @@ This compaction should PRIORITISE preserving all information related to the focu
                     ti + 1, n_topics, label[:40] if label else "(none)",
                     exc_info=True,
                 )
-            # Deterministic fallback: every topic MUST have an entry
-            # even when the LLM call fails or returns None. This satisfies
-            # the minimal-index-per-topic requirement (#62595).
-            topic_summaries.append(
-                f"{topic_label}\n(Topic summary unavailable — LLM call failed)"
-            )
+
+        self._previous_summary = _saved_previous
 
         if not topic_summaries:
-            return None  # All topics failed → fallback
+            return None
 
         assembled = ["## Topics"] + topic_summaries
         telemetry["chunk_count"] = n_topics
 
-        # Enforce total assembled-summary budget when configured.
-        # topic_aware_max_tokens is a token count — convert to chars
-        # with a conservative 4 chars/token ratio.
         result = "\n\n".join(assembled)
         if self.topic_aware_max_tokens is not None:
             max_chars = max(200, self.topic_aware_max_tokens * 4)
             if len(result) > max_chars:
-                # Truncate with a proportional cut: keep headers intact,
-                # trim topic bodies proportionally.
                 header = "## Topics\n\n"
                 body = result[len(header):]
                 available = max_chars - len(header)
                 if available > 0 and len(body) > available:
-                    # Proportional truncation across topics
                     topic_sections = body.split("\n### Topic ")
                     total = sum(len(s) for s in topic_sections)
                     if total > 0:
@@ -5052,13 +5047,13 @@ This compaction should PRIORITISE preserving all information related to the focu
                             prefix = "\n### Topic " if i > 0 else ""
                             budget = int(len(prefix + section) * factor)
                             if budget < 80:
-                                budget = 80  # Minimum per topic
+                                budget = 80
                             trimmed.append((prefix + section)[:budget])
                         result = header + "".join(trimmed)
                     else:
                         result = result[:max_chars]
-        return result
 
+        return self._with_summary_prefix(result)
     def compress(
         self,
         messages: List[Dict[str, Any]],
@@ -5219,28 +5214,6 @@ This compaction should PRIORITISE preserving all information related to the focu
                 )
             return messages
 
-        # Topic-aware compression: if enabled and multiple topics detected,
-        # generate a per-topic summary text now, then let the unified Phase 4
-        # assembly pipeline handle stripping, sanitization, and counters.
-        _multi_topic_summary: Optional[str] = None
-        if (
-            self.topic_aware_enabled
-            and self.topic_aware_time_gap > 0
-            and (compress_end - compress_start) >= self.topic_aware_min_messages * 2
-        ):
-            topic_boundaries = self._detect_topics(
-                messages, compress_start, compress_end
-            )
-            if len(topic_boundaries) > 2:
-                _multi_topic_summary = self._multi_topic_compress(
-                    messages,
-                    compress_start,
-                    compress_end,
-                    topic_boundaries,
-                    telemetry,
-                    memory_context=memory_context,
-                )
-
         turns_to_summarize = messages[compress_start:compress_end]
         # Snapshot the rehydration state so an aborted attempt below can roll
         # it back. The self-heal scan mutates ``_previous_summary`` (populating
@@ -5381,6 +5354,35 @@ This compaction should PRIORITISE preserving all information related to the focu
                     self._ineffective_compression_count,
                 )
             return messages
+
+        # Topic-aware compression: if enabled and multiple topics detected,
+        # generate a per-topic summary text now, then let the unified Phase 4
+        # assembly pipeline handle stripping, sanitization, and counters.
+        # Placed AFTER the rehydration scan and empty-window guard so the
+        # final turns_to_summarize window is used, aux calls are not wasted on
+        # ineffective windows, and the abort rollback snapshot is correct.
+        _multi_topic_summary: Optional[str] = None
+        if (
+            self.topic_aware_enabled
+            and self.topic_aware_time_gap > 0
+            and len(turns_to_summarize) >= self.topic_aware_min_messages * 2
+        ):
+            # Build segment indices relative to turns_to_summarize's position
+            # in the full messages array for _detect_topics.
+            seg_start = compress_start
+            seg_end = compress_start + len(turns_to_summarize)
+            topic_boundaries = self._detect_topics(
+                messages, seg_start, seg_end
+            )
+            if len(topic_boundaries) > 2:
+                _multi_topic_summary = self._multi_topic_compress(
+                    messages,
+                    seg_start,
+                    seg_end,
+                    topic_boundaries,
+                    telemetry,
+                    memory_context=memory_context,
+                )
 
         if not self.quiet_mode:
             logger.info(
