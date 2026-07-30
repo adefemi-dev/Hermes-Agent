@@ -13375,6 +13375,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "kanban": self._handle_kanban_command,
                 "subgoal": self._handle_subgoal_command,
                 "yolo": self._handle_yolo_command,
+                "auto": self._handle_auto_command,
                 "verbose": self._handle_verbose_command,
                 "footer": self._handle_footer_command,
                 "help": self._handle_help_command,

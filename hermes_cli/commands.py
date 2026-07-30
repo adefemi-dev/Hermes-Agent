@@ -217,6 +217,10 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("approvals", "Show or set the persistent dangerous-command approval mode",
                "Configuration", args_hint="[manual|smart|off]",
                subcommands=("manual", "smart", "off")),
+    CommandDef("auto", "Auto Mode: a safety classifier approves/declines "
+               "flagged commands instead of prompting you", "Configuration",
+               args_hint="[on|off|status]", subcommands=("on", "off", "status"),
+               busy_policy="dispatch"),
     CommandDef("reasoning", "Manage reasoning effort and display", "Configuration",
                args_hint="[level|show|hide|full|clamp] [--global]",
                subcommands=("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "show", "hide", "on", "off", "full", "clamp", "--global")),
@@ -1242,6 +1246,8 @@ _SLACK_PRIORITY_ALIASES = ("btw", "bg")
 #   - moa: high-cost slash mode, available through /hermes moa to avoid
 #     displacing existing native Slack slash commands at the 50-command cap.
 #   - debug: the log/report upload surface; reached via /hermes debug on Slack.
+#   - version: a low-frequency info command; reached via /hermes version on
+#     Slack. Freed up its slot for /auto, which landed at the cap.
 #   - egress: Docker-only proxy status; reachable as /hermes egress on Slack.
 #   - init: repo-scan AGENTS.md bootstrap — a cwd-centric dev command that is
 #     rare from Slack; reachable as /hermes init. Without this entry, adding
@@ -1256,7 +1262,10 @@ _SLACK_PRIORITY_ALIASES = ("btw", "bg")
 #     /hermes update on Slack. Demoted to free the native slot /approvals now
 #     claims — without this entry /approvals tips the registry past the 50-cap
 #     and silently clamps /update off, breaking Telegram parity.
-_SLACK_VIA_HERMES_ONLY = frozenset({"topup", "moa", "debug", "egress", "init", "version", "diff", "update"})
+#   - platform: low-frequency gateway routing command; reached via
+#     /hermes platform on Slack. Demoted to preserve the native /auto slot
+#     while staying within Slack's hard 50-command cap.
+_SLACK_VIA_HERMES_ONLY = frozenset({"topup", "moa", "debug", "egress", "init", "version", "diff", "update", "platform"})
 
 
 def _sanitize_slack_name(raw: str) -> str:
