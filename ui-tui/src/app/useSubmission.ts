@@ -74,7 +74,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
         text,
         {
           appendMessage,
-          enqueue: composerActions.enqueue,
+          enqueueToSession: composerActions.enqueueToSession,
           expand,
           gw,
           setLastUserMsg,
@@ -170,26 +170,23 @@ export function useSubmission(opts: UseSubmissionOptions) {
       const live = getUiState()
       const mode = live.busyInputMode
 
-      const enqueueText = () => {
-        if (opts.fallbackToFront) {
-          composerRefs.queueRef.current.unshift(full)
-          composerActions.syncQueue()
-        } else {
-          composerActions.enqueue(full)
-        }
-      }
-
-      const fallback = (note: string) => {
-        enqueueText()
-        sys(note)
-      }
-
       if (mode === 'queue') {
         return composerActions.enqueue(full)
       }
 
       if (mode === 'steer' && live.sid) {
-        gw.request<SessionSteerResponse>('session.steer', { session_id: live.sid, text: full })
+        // The session this prompt was typed into. `session.steer` can be
+        // rejected (or fail) long after the user has switched sessions, so the
+        // requeue is keyed to this id instead of writing through the active
+        // bucket — otherwise A's prompt is appended to B and then sent into B.
+        const originSid = live.sid
+
+        const fallback = (note: string) => {
+          composerActions.enqueueToSession(originSid, full, { front: opts.fallbackToFront })
+          sys(note)
+        }
+
+        gw.request<SessionSteerResponse>('session.steer', { session_id: originSid, text: full })
           .then(raw => {
             const r = asRpcResult<SessionSteerResponse>(raw)
 
@@ -208,7 +205,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // and file-drop interpolation exactly once.
       send(full)
     },
-    [composerActions, composerRefs, gw, send, sys]
+    [composerActions, gw, send, sys]
   )
 
   const dispatchSubmission = useCallback(
