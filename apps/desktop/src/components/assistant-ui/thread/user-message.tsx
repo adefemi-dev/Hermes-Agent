@@ -3,8 +3,10 @@ import { type FC, type ReactNode, useCallback, useRef, useState } from 'react'
 
 import { DirectiveContent } from '@/components/assistant-ui/directive-text'
 import { messageAttachmentRefs, messageContentText } from '@/components/assistant-ui/thread/content'
-import { QuoteSelectionContextMenu } from '@/components/assistant-ui/thread/quote-selection'
+import { hasSelectedTextWithin, QuoteSelectionContextMenu } from '@/components/assistant-ui/thread/quote-selection'
+import { ReactionBadge, ReactionPicker } from '@/components/assistant-ui/thread/message-reactions'
 import { type RestoreMessageTarget } from '@/components/assistant-ui/thread/types'
+import { useMessageReactions } from '@/components/assistant-ui/thread/use-message-reactions'
 import { UserMessageText } from '@/components/assistant-ui/thread/user-message-text'
 import { Codicon } from '@/components/ui/codicon'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
@@ -145,6 +147,17 @@ export const UserMessage: FC<{
     return messageAttachmentRefs(custom.attachmentRefs)
   })
 
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const { enabled: reactionsEnabled, react, reactions: shownReactions } = useMessageReactions(messageId, 'user')
+
+  const pickEmoji = useCallback(
+    (emoji: null | string) => {
+      setPickerOpen(false)
+      react(emoji)
+    },
+    [react]
+  )
+
   // Sticky human bubbles clamp to ~2 lines with a soft fade so a long prompt
   // doesn't dominate the viewport while the response streams underneath; the
   // clamp lifts on hover / focus (see styles.css). We measure the *unclamped*
@@ -258,8 +271,31 @@ export const UserMessage: FC<{
       >
         <QuoteSelectionContextMenu>
           <ActionBarPrimitive.Root className="relative w-full max-w-full" data-slot="aui_user-bubble-actions">
-            <div className="human-message-with-todos-wrapper flex w-full flex-col gap-0">
-              <div className="relative w-full">
+          <div className="human-message-with-todos-wrapper flex w-full flex-col gap-0">
+            <ReactionPicker
+              onOpenChange={setPickerOpen}
+              onSelect={pickEmoji}
+              open={pickerOpen}
+              selected={shownReactions.find(reaction => reaction.author === 'user')?.emoji}
+            >
+              <div
+                className="relative w-full"
+                onContextMenu={
+                  // Right-click is the desktop stand-in for iOS touch-and-hold.
+                  readOnly || !reactionsEnabled
+                    ? undefined
+                    : event => {
+                        // A local text selection belongs to the quote menu;
+                        // reactions remain the fallback for an unselected bubble.
+                        if (hasSelectedTextWithin(event.currentTarget)) {
+                          return
+                        }
+
+                        event.preventDefault()
+                        setPickerOpen(true)
+                      }
+                }
+              >
                 {readOnly ? (
                   // Spectator transcript: clicking only toggles the clamp so the
                   // full prompt is readable — never opens an edit composer.
@@ -337,31 +373,40 @@ export const UserMessage: FC<{
                   </div>
                 )}
               </div>
-              <BranchPickerPrimitive.Root
-                className={cn(
-                  'checkpoint-container flex items-center gap-1 pb-0 pt-1 pl-1.5 text-[0.75rem] leading-none text-(--ui-text-tertiary)',
-                  readOnly && 'hidden'
-                )}
-                hideWhenSingleBranch
+            </ReactionPicker>
+            {/* Below the bubble, same register as the assistant action row:
+                same emoji size, same vertical padding, right-aligned to the
+                sent bubble. Overlaying the corner read badly in practice. */}
+            <ReactionBadge
+              className="justify-end gap-1.5 py-1.5 pr-1.5"
+              onRetract={() => react(null)}
+              reactions={shownReactions}
+            />
+            <BranchPickerPrimitive.Root
+              className={cn(
+                'checkpoint-container flex items-center gap-1 pb-0 pt-1 pl-1.5 text-[0.75rem] leading-none text-(--ui-text-tertiary)',
+                readOnly && 'hidden'
+              )}
+              hideWhenSingleBranch
+            >
+              <span aria-hidden className="checkpoint-icon size-1.5 rounded-full border border-current" />
+              <BranchPickerPrimitive.Previous
+                className="checkpoint-restore-text rounded-sm bg-transparent px-1 opacity-65 hover:opacity-100 disabled:hidden disabled:cursor-default"
+                title={copy.restorePrevious}
               >
-                <span aria-hidden className="checkpoint-icon size-1.5 rounded-full border border-current" />
-                <BranchPickerPrimitive.Previous
-                  className="checkpoint-restore-text rounded-sm bg-transparent px-1 opacity-65 hover:opacity-100 disabled:hidden disabled:cursor-default"
-                  title={copy.restorePrevious}
-                >
-                  {copy.restoreCheckpoint}
-                </BranchPickerPrimitive.Previous>
-                <span className="checkpoint-divider opacity-55">
-                  <BranchPickerPrimitive.Number />/<BranchPickerPrimitive.Count />
-                </span>
-                <BranchPickerPrimitive.Next
-                  className="checkpoint-restore-text rounded-sm bg-transparent px-1 opacity-65 hover:opacity-100 disabled:hidden disabled:cursor-default"
-                  title={copy.restoreNext}
-                >
-                  {copy.goForward}
-                </BranchPickerPrimitive.Next>
-              </BranchPickerPrimitive.Root>
-            </div>
+                {copy.restoreCheckpoint}
+              </BranchPickerPrimitive.Previous>
+              <span className="checkpoint-divider opacity-55">
+                <BranchPickerPrimitive.Number />/<BranchPickerPrimitive.Count />
+              </span>
+              <BranchPickerPrimitive.Next
+                className="checkpoint-restore-text rounded-sm bg-transparent px-1 opacity-65 hover:opacity-100 disabled:hidden disabled:cursor-default"
+                title={copy.restoreNext}
+              >
+                {copy.goForward}
+              </BranchPickerPrimitive.Next>
+            </BranchPickerPrimitive.Root>
+          </div>
           </ActionBarPrimitive.Root>
         </QuoteSelectionContextMenu>
       </StickyHumanMessageContainer>
