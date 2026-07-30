@@ -177,18 +177,22 @@ def get_secret(name: str, default: Optional[str] = None) -> Optional[str]:
     return val if val is not None else default
 
 
-def load_env_file(env_path: Path) -> Dict[str, str]:
+def load_env_file(env_path: Path, *, strict: bool = False) -> Dict[str, str]:
     """Parse a ``.env`` file into a plain dict WITHOUT touching ``os.environ``.
 
     Used to load a profile's secrets into an isolated mapping for
     ``set_secret_scope``. Mirrors python-dotenv's basic parsing (KEY=VALUE,
     ``export`` prefix, ``#`` comments, optional matching quotes) but never
     mutates the process environment — that isolation is the whole point.
+    Set ``strict=True`` when callers need to distinguish an unreadable file
+    from a valid empty file and surface their own secret-safe warning.
     """
     secrets: Dict[str, str] = {}
     try:
         text = env_path.read_text(encoding="utf-8")
     except (FileNotFoundError, OSError, UnicodeDecodeError):
+        if strict:
+            raise
         return secrets
 
     for raw in text.splitlines():
