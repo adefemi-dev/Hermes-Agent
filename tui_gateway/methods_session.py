@@ -414,7 +414,11 @@ def _(rid, params: dict) -> dict:
             # history becomes the resumed session record's working conversation),
             # so heal a durable ``user;user`` violation once here instead of
             # re-firing the pre-request repair on every subsequent turn.
-            history = db.get_messages_as_conversation(target, repair_alternation=True)
+            history = db.get_messages_as_conversation(
+                target,
+                repair_alternation=True,
+                include_row_ids=True,
+            )
         except Exception as e:
             if lease is not None:
                 lease.release()
@@ -2625,14 +2629,24 @@ def _(rid, params: dict) -> dict:
                 ),
             )
             for msg in history:
-                db.append_message(
+                row_id = db.append_message(
                     session_id=new_key,
                     role=msg.get("role", "user"),
                     content=msg.get("content"),
+                    # Keep tool-call pairing intact in the copied transcript and
+                    # retain a unique fallback for post-branch content updates.
+                    tool_name=msg.get("tool_name") or msg.get("name"),
+                    tool_calls=msg.get("tool_calls"),
+                    tool_call_id=msg.get("tool_call_id"),
                     # Preserve the parent's original message timestamps —
                     # branch copies are history, not new activity (9d73006ad).
                     timestamp=msg.get("timestamp"),
                 )
+                # The shallow copy still points at the parent's durable row.
+                # Re-stamp every message with its child row id; tool messages
+                # need it for post-flush content updates and the desktop uses
+                # it to address reactions on any visible role.
+                msg["_row_id"] = row_id
             db.set_session_title(new_key, title)
         except Exception as e:
             if lease is not None:
