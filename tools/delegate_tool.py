@@ -3340,15 +3340,22 @@ def delegate_task(
             n = len(_goals)
             note = (
                 "Subagent is running in the background. You and the user can "
-                "keep working; its full result re-enters the conversation as a "
-                "new message when it finishes. Do not wait or poll — just "
-                "continue."
+                "keep working; its full result re-enters the conversation as "
+                "a new message when it finishes. Continue any independent "
+                "work that does not depend on its result. If no independent "
+                "work remains, end the current turn and wait for the "
+                "automatic completion message. Do not repeatedly check task "
+                "status, transcript files, or output files."
                 if n == 1 else
                 f"{n} subagents are running in parallel in the background. You "
                 f"and the user can keep working; they wait on each other and "
                 f"their consolidated results re-enter the conversation as a "
-                f"single message once ALL of them finish. Do not wait or poll "
-                f"— just continue."
+                f"single message once ALL of them finish. Continue any "
+                f"independent work that does not depend on their results. If "
+                f"no independent work remains, end the current turn and wait "
+                f"for the automatic consolidated completion message. Do not "
+                f"repeatedly check task status, transcript files, or output "
+                f"files."
             )
             payload = {
                 "status": "dispatched",
@@ -3363,8 +3370,11 @@ def delegate_task(
                 payload["live_transcripts_hint"] = (
                     "Each subagent streams a human-readable transcript of its "
                     "operations to the file listed above (append-only, one per "
-                    "task). Read or `tail -f` these paths at any time to watch "
-                    "a child work while it runs."
+                    "task). These transcripts are available for explicit "
+                    "user-requested live monitoring or diagnostics only; they "
+                    "may be incomplete while a child is running and are not a "
+                    "completion signal. For ordinary delegation, wait for the "
+                    "automatic consolidated result."
                 )
             return json.dumps(payload, ensure_ascii=False)
 
@@ -3706,15 +3716,17 @@ def _build_top_level_description() -> str:
         "you and the user keep working, and the completed result re-enters "
         "the conversation as a new message. A "
         "batch returns one handle, runs N subagents concurrently, and delivers "
-        "one consolidated result after ALL of them finish. Do NOT wait or poll; "
-        "just continue with other work after dispatching.\n\n"
+        "one consolidated result after ALL of them finish. Continue any "
+        "independent work that does not depend on their results. If none remains, "
+        "end the turn and wait for the automatic consolidated completion message; "
+        "do NOT poll status, transcript files, or output files.\n\n"
         "LIVE TRANSCRIPTS: the dispatch response includes 'live_transcripts' — "
         "one append-only human-readable log file per task (under "
         "cache/delegation/live/<delegation_id>/). Each child streams its "
-        "assistant text, tool calls, and tool results there while it runs. "
-        "Read (or `tail -f` in a terminal) those paths any time you or the "
-        "user want to see what a subagent is actually doing instead of "
-        "waiting for the final summary.\n\n"
+        "assistant text, tool calls, and tool results there while it runs. The "
+        "paths are for explicit user-requested live monitoring or diagnostics; "
+        "they may be incomplete while children run and are not completion "
+        "signals. For ordinary delegation, wait for the consolidated result.\n\n"
         "WHEN TO USE delegate_task:\n"
         "- Reasoning-heavy subtasks (debugging, code review, research synthesis)\n"
         "- Tasks that would flood your context with intermediate data\n"
