@@ -179,13 +179,21 @@ def _strip_cron_safe_constructs(prompt: str) -> str:
     cron job that loads 2+ GitHub skills (e.g. github-issues +
     github-pr-workflow + github-code-review) contains several such blocks,
     and the old ``re.search`` + single ``str.replace`` left the rest to trip
-    the exfil_curl_auth_header detector on every run. The trailing
-    ``[^\\n]*`` also consumes the rest of the URL path so no dangling
-    fragment remains.
+    the exfil_curl_auth_header detector on every run.
+
+    The allowlist is deliberately bounded to one simple shell command.
+    Consuming through ``&&``, ``||``, ``;``, ``|``, command substitution
+    (``$()`` / backticks), or process substitution would erase an embedded
+    exfiltration command before the broader scanner can inspect it. Before the
+    auth header, accept only curl option tokens rather than transfer targets;
+    otherwise an attacker could put an arbitrary URL before the later GitHub
+    URL and have the replacement erase the credential-bearing command.
     """
     return re.sub(
-        rf'curl\s+[^\n]*(?:-H|--header)\s+["\']Authorization:\s*token\s+{_CRON_SECRET_VAR_RE}["\']'
-        r'\s+["\']?https://api\.github\.com(?:/|\b)[^\n]*',
+        rf'curl\s+(?:-{{1,2}}[A-Za-z][A-Za-z0-9-]*\s+)*(?:-H|--header)\s+'
+        rf'["\']Authorization:\s*token\s+{_CRON_SECRET_VAR_RE}["\']'
+        r'\s+["\']?https://api\.github\.com'
+        r'(?:(?:/[^\s"\'&|;()`]*)|(?=["\'\s&|;]|$))["\']?',
         'curl https://api.github.com/user',
         prompt,
         flags=re.IGNORECASE,
