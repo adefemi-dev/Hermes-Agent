@@ -165,31 +165,19 @@ def _(rid, params: dict) -> dict:
         if db is None:
             return _db_unavailable_error(rid, code=5006)
         try:
-            # Resume picker should surface human conversation sessions from every
-            # user-facing surface — CLI, TUI, all gateway platforms (including new
-            # ones not enumerated here), ACP adapter clients, webhook sessions,
-            # custom `HERMES_SESSION_SOURCE` values, and older installs with
-            # different source labels. We deny-list only the noisy internal
-            # sources (``tool`` sub-agent runs) rather than allow-listing a
-            # fixed set of platform names that goes stale whenever a new
-            # platform is added or a user names their own source.
-            deny = frozenset({"tool"})
+            include_cron = params.get("include_cron", True)
+            if not isinstance(include_cron, bool):
+                raise ValueError("include_cron must be a boolean")
 
+            exclude_sources = ["tool"] if include_cron else ["cron", "tool"]
             limit = int(params.get("limit", 200) or 200)
-            # Over-fetch modestly so per-source filtering doesn't leave us
-            # short; the compression-tip projection in ``list_sessions_rich``
-            # can also merge rows.
-            fetch_limit = max(limit * 2, 200)
-            rows = [
-                s
-                for s in db.list_sessions_rich(
-                    source=None,
-                    limit=fetch_limit,
-                    order_by_last_active=True,
-                    compact_rows=True,
-                )
-                if (s.get("source") or "").strip().lower() not in deny
-            ][:limit]
+            rows = db.list_sessions_rich(
+                source=None,
+                exclude_sources=exclude_sources,
+                limit=limit,
+                order_by_last_active=True,
+                compact_rows=True,
+            )
             return _ok(
                 rid,
                 {
@@ -206,6 +194,8 @@ def _(rid, params: dict) -> dict:
                     ]
                 },
             )
+        except ValueError as e:
+            return _err(rid, 4006, str(e))
         except Exception as e:
             return _err(rid, 5006, str(e))
 
