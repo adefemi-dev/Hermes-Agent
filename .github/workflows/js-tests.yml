@@ -7,19 +7,39 @@ on:
 jobs:
   workspaces:
     name: List npm workspaces
-    runs-on: ubuntu-latest
+    runs-on: arc-runner-set
     timeout-minutes: 20
     outputs:
       checks: ${{ steps.set-matrix.outputs.checks }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
-          cache: npm
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: npm-cache
+        with:
+          # Cache every workspace's node_modules, not just the root: npm
+          # nests conflicting-version deps inside apps/*/node_modules etc.,
+          # and a root-only cache restores an incomplete install.
+          path: |
+            node_modules
+            apps/*/node_modules
+            ui-tui/node_modules
+            ui-tui/packages/*/node_modules
+            web/node_modules
+            tests-js/node_modules
+          # noscripts flavor: MUST NOT share a key with full `npm ci`
+          # installs (electron postinstall binary, node-pty build).
+          # node22 in the key: sync with setup-node's node-version.
+          key: node-modules-noscripts-node22-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+
       - uses: ./.github/actions/retry
         with:
           command: npm ci --ignore-scripts
+        if: steps.npm-cache.outputs.cache-hit != 'true'
+
       - id: set-matrix
         run: |
           node -e '
@@ -51,7 +71,7 @@ jobs:
   check:
     name: ${{ matrix.package }} / ${{ matrix.script }}
     needs: workspaces
-    runs-on: ubuntu-latest
+    runs-on: arc-runner-set
     timeout-minutes: 20
     strategy:
       matrix:
@@ -59,11 +79,30 @@ jobs:
       fail-fast: false # report all failures, not just the first one
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
-          cache: npm
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: npm-cache
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            ui-tui/node_modules
+            ui-tui/packages/*/node_modules
+            web/node_modules
+            tests-js/node_modules
+          # node22 in the key: node-pty/electron native artifacts are
+          # node-major-specific; sync with setup-node's node-version.
+          key: node-modules-full-node22-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+
       - uses: ./.github/actions/retry
         with:
           command: npm ci
-      - run: npm run --prefix ${{ matrix.package }} ${{ matrix.script }}
+        if: steps.npm-cache.outputs.cache-hit != 'true'
+
+      - uses: ./.github/actions/profile
+        with:
+          label: js-${{ matrix.package }}-${{ matrix.script }}
+          command: npm run --prefix ${{ matrix.package }} ${{ matrix.script }}
