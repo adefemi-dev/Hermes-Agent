@@ -1235,6 +1235,9 @@ class APIServerAdapter(BasePlatformAdapter):
         self._runner: Optional["web.AppRunner"] = None
         self._site: Optional["web.TCPSite"] = None
         self._response_store = ResponseStore()
+        # Peer adapters registry: Platform -> BasePlatformAdapter instance.
+        # Set by GatewayRunner at startup; used by /api/weixin/send.
+        self._peer_adapters: Dict[str, Any] = {}
         # Active run streams: run_id -> asyncio.Queue of SSE event dicts
         self._run_streams: Dict[str, "asyncio.Queue[Optional[Dict]]"] = {}
         # Creation timestamps for orphaned-run TTL sweep
@@ -1846,6 +1849,7 @@ class APIServerAdapter(BasePlatformAdapter):
             ("GET", "/v1/runs/{run_id}/events", self._handle_run_events),
             ("POST", "/v1/runs/{run_id}/approval", self._handle_run_approval),
             ("POST", "/v1/runs/{run_id}/stop", self._handle_stop_run),
+            ("POST", "/api/weixin/send", self._handle_weixin_send),
         ]
         if _CRON_AVAILABLE:
             # Chronos managed-cron fire webhook (NAS → agent). Authenticated
@@ -5523,6 +5527,157 @@ class APIServerAdapter(BasePlatformAdapter):
 
             return web.json_response({"status": "accepted", "job_id": job_id}, status=202)
 
+    # ------------------------------------------------------------------
+    # Weixin send proxy
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _mask_chat_id(chat_id: str) -> str:
+        """Mask chat_id for audit logs to reduce PII exposure.
+
+        Shows first 4 and last 4 chars with *** in between.
+        Short IDs (< 12 chars) are fully masked.
+        """
+        if len(chat_id) < 12:
+            return "***"
+        return f"{chat_id[:4]}***{chat_id[-4:]}"
+
+    async def _handle_weixin_send(self, request: "web.Request") -> "web.Response":
+        """POST /api/weixin/send - send a WeChat message via the gateway's
+        WeixinAdapter, avoiding the duplicate-session (ret=-2) problem.
+
+        Body: {"chat_id": "...", "message": "..."}
+        Returns: {"success": true/false, "message_id": "...", "error": "..."}
+        """
+        caller = (
+            request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            or request.headers.get("X-Real-IP", "")
+            or request.remote
+            or "unknown"
+        )
+
+        auth_err = self._check_auth(request)
+        if auth_err:
+            logger.info(
+                "[weixin-send-audit] ts=%s caller=%s result=auth_failed",
+                time.strftime("%Y-%m-%dT%H:%M:%S%z"), caller,
+            )
+            return auth_err
+
+        if request.content_type != "application/json":
+            return web.json_response(
+                {"success": False, "error": "Content-Type must be application/json"},
+                status=415,
+            )
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"success": False, "error": "invalid JSON body"},
+                status=400,
+            )
+
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"success": False, "error": "JSON body must be an object"},
+                status=400,
+            )
+
+        raw_chat_id = body.get("chat_id")
+        raw_message = body.get("message")
+        if raw_chat_id is None or raw_message is None:
+            return web.json_response(
+                {"success": False, "error": "chat_id and message are required"},
+                status=400,
+            )
+        if not isinstance(raw_chat_id, str) or not isinstance(raw_message, str):
+            return web.json_response(
+                {"success": False, "error": "chat_id and message must be strings"},
+                status=400,
+            )
+
+        chat_id = raw_chat_id.strip()
+        message = raw_message.strip()
+
+        if not chat_id or not message:
+            return web.json_response(
+                {"success": False, "error": "chat_id and message are required"},
+                status=400,
+            )
+        if len(chat_id) > 255:
+            return web.json_response(
+                {"success": False, "error": "chat_id too long (max 255 chars)"},
+                status=400,
+            )
+        if not (chat_id.endswith("@im.wechat") or chat_id.endswith("@chatroom")):
+            return web.json_response(
+                {"success": False, "error": "chat_id must end with @im.wechat or @chatroom"},
+                status=400,
+            )
+        if len(message) > 4096:
+            return web.json_response(
+                {"success": False, "error": "message too long (max 4096 chars)"},
+                status=400,
+            )
+
+        from gateway.config import Platform as _Plat
+        # Resolve Weixin adapter: named profile takes priority over default.
+        # Routes are mirrored under /p/{profile}/... so match_info may carry "profile".
+        profile = (request.match_info.get("profile") or "").strip()
+        weixin_adapter = None
+        if profile:
+            runner = getattr(self, "gateway_runner", None)
+            profile_adapters = getattr(runner, "_profile_adapters", {})
+            if profile in profile_adapters:
+                weixin_adapter = profile_adapters[profile].get(_Plat.WEIXIN)
+        if weixin_adapter is None:
+            weixin_adapter = self._peer_adapters.get(_Plat.WEIXIN)
+        if weixin_adapter is None:
+            logger.info(
+                "[weixin-send-audit] ts=%s caller=%s chat=%s len=%d result=adapter_unavailable",
+                time.strftime("%Y-%m-%dT%H:%M:%S%z"), caller,
+                self._mask_chat_id(chat_id), len(message),
+            )
+            return web.json_response(
+                {"success": False, "error": "weixin adapter not connected"},
+                status=503,
+            )
+
+        try:
+            result = await weixin_adapter.send(chat_id=chat_id, content=message)
+            logger.info(
+                "[weixin-send-audit] ts=%s caller=%s chat=%s len=%d result=%s msg_id=%s error=%s",
+                time.strftime("%Y-%m-%dT%H:%M:%S%z"), caller,
+                self._mask_chat_id(chat_id), len(message),
+                "ok" if result.success else "send_failed",
+                result.message_id or "",
+                result.error or "",
+            )
+            resp: Dict[str, Any] = {"success": result.success}
+            if result.message_id:
+                resp["message_id"] = result.message_id
+            if result.error:
+                resp["error"] = result.error
+            status = 200 if result.success else 502
+            return web.json_response(resp, status=status)
+        except Exception as exc:
+            error_str = str(exc)
+            logger.info(
+                "[weixin-send-audit] ts=%s caller=%s chat=%s len=%d result=exception error=%s",
+                time.strftime("%Y-%m-%dT%H:%M:%S%z"), caller,
+                self._mask_chat_id(chat_id), len(message), error_str,
+            )
+            logger.exception("weixin send failed for %s", chat_id)
+            if "ret=-2" in error_str or "session" in error_str.lower():
+                return web.json_response(
+                    {"success": False, "error": error_str},
+                    status=503,
+                )
+            return web.json_response(
+                {"success": False, "error": error_str},
+                status=500,
+            )
 
     # ------------------------------------------------------------------
     # Output extraction helper

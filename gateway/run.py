@@ -10866,6 +10866,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self.delivery_router.adapters = self.adapters
         self._wire_teams_pipeline_runtime()
 
+        # Wire peer adapters and runner reference into API server
+        # for /api/weixin/send proxy (profile-aware adapter resolution).
+        if Platform.API_SERVER in self.adapters:
+            api = self.adapters[Platform.API_SERVER]
+            api._peer_adapters = self.adapters
+            api.gateway_runner = self
+
         self._running = True
         self._update_runtime_status("running")
 
