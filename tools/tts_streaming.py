@@ -83,33 +83,170 @@ def take_speech_interrupted() -> bool:
 
 # Sentence boundary: after .!? followed by whitespace, or a blank line.
 SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s|\n)|(?:\n\n)")
-_THINK_BLOCK_RE = re.compile(r"<think[\s>].*?</think>", flags=re.DOTALL)
+_THINK_BLOCK_RE = re.compile(
+    r"<think(?:\s[^>]*)?>.*?</think\s*>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_THINK_OPEN_RE = re.compile(r"<think(?:\s[^>]*)?>", flags=re.IGNORECASE)
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_VERIFIER_START_RE = re.compile(
+    r"(?:⚠️?\s*)?File-mutation verifier:",
+    flags=re.IGNORECASE,
+)
 
 
 class SentenceChunker:
     """Incremental sentence cutter for LLM token deltas.
 
-    Shared by the speaker pipeline (`stream_tts_to_speaker`) and the
-    speak-stream WebSocket so every surface cuts speech identically. Strips
-    ``<think>`` blocks (even split across deltas) and merges fragments shorter
-    than *min_len* into the following sentence, so "Ha!" rides along with the
-    sentence after it instead of stalling as a tiny clip.
+    Shared by every streaming speech surface. Protected non-spoken blocks are
+    removed before sentence cutting, even when their delimiters span deltas.
+    Optional pronunciation substitutions inform boundary selection without
+    altering returned display text. A boundary inside a configured phrase is
+    held until the phrase can be matched, so terms such as ``Dr. Smith`` reach
+    the speech-only rewrite intact.
     """
 
-    def __init__(self, min_len: int = 20):
+    def __init__(self, min_len: int = 20, pronunciation_substitutions: object = None):
         self.min_len = min_len
         self.buf = ""
+        self._discard_rest = False
+        from tools.tts_text_normalize import get_pronunciation_substitutions
+
+        self._pronunciation_substitutions = get_pronunciation_substitutions({
+            "pronunciation": {"substitutions": pronunciation_substitutions},
+        })
+        self._pronunciation_sources = tuple(self._pronunciation_substitutions)
+
+    @property
+    def holding_protected_text(self) -> bool:
+        """Whether an open protected block is waiting for its closing marker."""
+        return (
+            self._has_open_protected_block()
+            or self._partial_protected_tail_start(self.buf) is not None
+        )
+
+    @property
+    def holding_pronunciation_lookahead(self) -> bool:
+        """Whether the buffer ends inside a configured source phrase."""
+        return self._substitution_may_cross_boundary(len(self.buf))
+
+    def _remove_complete_protected_blocks(self, text: str) -> str:
+        text = _THINK_BLOCK_RE.sub("", text)
+        for verifier in _VERIFIER_START_RE.finditer(text):
+            prefix = text[:verifier.start()]
+            # Literal verifier examples inside fenced documentation or an open
+            # think block are protected content, not the start of the actual
+            # hidden verifier footer. Complete think blocks were removed above.
+            if prefix.count("```") % 2 or _THINK_OPEN_RE.search(prefix):
+                continue
+            text = text[:verifier.start()]
+            self._discard_rest = True
+            break
+        return text
+
+    def _has_open_protected_block(self) -> bool:
+        return bool(_THINK_OPEN_RE.search(self.buf) or self.buf.count("```") % 2)
+
+    @staticmethod
+    def _partial_protected_tail_start(text: str) -> Optional[int]:
+        """Return the start of an incomplete protected opening delimiter."""
+        starts: List[int] = []
+
+        last_angle = text.rfind("<")
+        if last_angle >= 0:
+            fragment = text[last_angle:].casefold()
+            if "<think".startswith(fragment) or (
+                fragment.startswith("<think") and ">" not in fragment
+            ):
+                starts.append(last_angle)
+
+        trailing_ticks = len(text) - len(text.rstrip("`"))
+        if trailing_ticks in (1, 2):
+            starts.append(len(text) - trailing_ticks)
+
+        line_start = text.rfind("\n") + 1
+        line = text[line_start:]
+        stripped = line.lstrip()
+        if stripped.startswith("⚠"):
+            offset = line_start + (len(line) - len(stripped))
+            folded = stripped.casefold()
+            prefixes = (
+                "⚠ file-mutation verifier:",
+                "⚠️ file-mutation verifier:",
+            )
+            if any(prefix.startswith(folded) for prefix in prefixes):
+                starts.append(offset)
+
+        return min(starts) if starts else None
+
+    def _strip_open_protected_tail(self, text: str) -> str:
+        starts = []
+        think = _THINK_OPEN_RE.search(text)
+        if think is not None:
+            starts.append(think.start())
+        if text.count("```") % 2:
+            fence = text.rfind("```")
+            if fence >= 0:
+                starts.append(fence)
+        partial = self._partial_protected_tail_start(text)
+        if partial is not None:
+            starts.append(partial)
+        return text[:min(starts)] if starts else text
+
+    def _boundary_is_inside_fenced_code(self, boundary_end: int) -> bool:
+        return any(
+            match.start() < boundary_end <= match.end()
+            for match in _FENCED_CODE_BLOCK_RE.finditer(self.buf)
+        )
+
+    @staticmethod
+    def _is_word_char(char: str) -> bool:
+        return bool(char and re.match(r"\w", char))
+
+    def _substitution_may_cross_boundary(self, split: int) -> bool:
+        """Return True when a configured source may span *split*.
+
+        This includes an incomplete source prefix at the end of the current
+        buffer, which delays only the candidate boundary until the next delta
+        confirms or rejects the match.
+        """
+        if not self._pronunciation_sources:
+            return False
+        folded = self.buf.casefold()
+        for source in self._pronunciation_sources:
+            source_folded = source.casefold()
+            source_len = len(source)
+            first_start = max(0, split - source_len + 1)
+            for start in range(first_start, split):
+                end = start + source_len
+                if not (start < split < end):
+                    continue
+                available_end = min(len(self.buf), end)
+                if folded[start:available_end] != source_folded[:available_end - start]:
+                    continue
+                if start > 0 and self._is_word_char(self.buf[start - 1]):
+                    continue
+                if len(self.buf) >= end:
+                    if end < len(self.buf) and self._is_word_char(self.buf[end]):
+                        continue
+                return True
+        return False
 
     def feed(self, delta: str) -> List[str]:
         """Absorb *delta*; return every complete sentence now ready to speak."""
-        self.buf = _THINK_BLOCK_RE.sub("", self.buf + delta)
-        if "<think" in self.buf and "</think>" not in self.buf:
-            return []  # open think tag — the closing tag may arrive next delta
+        if self._discard_rest:
+            return []
+        self.buf = self._remove_complete_protected_blocks(self.buf + delta)
+        if self.holding_protected_text:
+            return []
         out: List[str] = []
         start = 0  # skip boundaries that would leave the head too short
         while m := SENTENCE_BOUNDARY_RE.search(self.buf, start):
-            head = self.buf[: m.end()]
-            if len(head.strip()) < self.min_len:
+            if self._boundary_is_inside_fenced_code(m.end()):
+                start = m.end()
+                continue
+            head = self.buf[:m.end()]
+            if len(head.strip()) < self.min_len or self._substitution_may_cross_boundary(m.end()):
                 start = m.end()
                 continue
             out.append(head)
@@ -119,8 +256,10 @@ class SentenceChunker:
 
     def flush(self) -> List[str]:
         """Drain the tail (end-of-text or long-idle flush)."""
-        tail = _THINK_BLOCK_RE.sub("", self.buf).strip()
+        tail = self._remove_complete_protected_blocks(self.buf)
+        tail = self._strip_open_protected_tail(tail).strip()
         self.buf = ""
+        self._discard_rest = False
         return [tail] if tail else []
 
 

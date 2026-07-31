@@ -30,8 +30,71 @@ class TestSentenceChunker:
 
     def test_think_blocks_are_stripped_even_across_deltas(self):
         c = ts.SentenceChunker()
-        assert c.feed("<think>secret reason") == []
-        assert c.feed("ing</think>The actual spoken answer. ") == ["The actual spoken answer. "]
+        assert c.feed("<THINK>secret reason.") == []
+        assert c.feed(" More.</ThInK>The actual spoken answer. ") == [
+            "The actual spoken answer. "
+        ]
+
+    def test_partial_think_opener_is_held_across_deltas(self):
+        c = ts.SentenceChunker()
+        assert c.feed("This visible answer is long enough. <thi") == []
+        assert c.holding_protected_text is True
+        out = c.feed("nk>secret reason.</think>Another visible answer follows. ")
+        assert "secret" not in "".join(out)
+        assert "This visible answer is long enough." in "".join(out)
+        assert c.holding_protected_text is False
+
+    def test_fenced_code_is_held_across_deltas_and_not_used_as_boundary(self):
+        c = ts.SentenceChunker()
+        assert c.feed("```python\nsecret = 'do not speak'.") == []
+        assert c.feed("\n```The actual spoken answer. ") == [
+            "```python\nsecret = 'do not speak'.\n```The actual spoken answer. "
+        ]
+
+    def test_partial_fence_opener_is_held_across_deltas(self):
+        c = ts.SentenceChunker()
+        assert c.feed("This visible answer is long enough. ``") == []
+        assert c.holding_protected_text is True
+        out = c.feed("`python\nsecret.\n```Another visible answer follows. ")
+        assert "secret" in "".join(out)  # retained for display; stripped before speech
+        assert c.holding_protected_text is False
+
+    def test_verifier_footer_and_later_deltas_are_never_spoken(self):
+        c = ts.SentenceChunker()
+        assert c.feed(
+            "The public answer is ready. ⚠️ File-mutation verifier: hidden. "
+        ) == ["The public answer is ready. "]
+        assert c.feed("More private verifier instructions. ") == []
+        assert c.flush() == []
+
+    def test_verifier_literal_inside_fenced_code_does_not_discard_visible_tail(self):
+        c = ts.SentenceChunker()
+        raw = (
+            "```text\n"
+            "⚠️ File-mutation verifier: literal documentation sample.\n"
+            "```The actual visible answer follows."
+        )
+        assert c.feed(raw) == []
+        assert c.flush() == [raw]
+
+    def test_partial_verifier_header_is_held_across_deltas(self):
+        c = ts.SentenceChunker()
+        assert c.feed("This visible answer is long enough.\n⚠️ File-mut") == []
+        assert c.holding_protected_text is True
+        out = c.feed("ation verifier: hidden. More hidden details. ")
+        assert [item.strip() for item in out] == ["This visible answer is long enough."]
+        assert c.holding_protected_text is False
+
+    def test_pronunciation_phrase_can_span_sentence_boundary_and_deltas(self):
+        c = ts.SentenceChunker(
+            pronunciation_substitutions={"Dr. Smith": "Doctor Smith"},
+        )
+        assert c.feed("Please book an appointment with Dr. ") == []
+        assert c.holding_pronunciation_lookahead is True
+        assert c.feed("Smith tomorrow. ") == [
+            "Please book an appointment with Dr. Smith tomorrow. "
+        ]
+        assert c.holding_pronunciation_lookahead is False
 
 
     def test_paragraph_break_is_a_boundary(self):
@@ -162,6 +225,29 @@ def _drain_queue(sentences):
     return q
 
 
+_IDLE = object()
+
+
+class _IdleOnceQueue:
+    """Queue stub that inserts one producer-idle timeout between deltas."""
+
+    def __init__(self, items):
+        self._items = list(items)
+
+    def get(self, timeout=None):
+        if not self._items:
+            raise queue.Empty
+        item = self._items.pop(0)
+        if item is _IDLE:
+            raise queue.Empty
+        return item
+
+    def get_nowait(self):
+        if not self._items:
+            raise queue.Empty
+        return self._items.pop(0)
+
+
 def _sd_mock():
     sd = MagicMock()
     out = MagicMock()
@@ -173,6 +259,7 @@ def test_streamer_path_applies_symbol_bearing_pronunciation_before_normalization
     from tools import tts_tool
 
     seen = []
+    displayed = []
 
     class _Fake(ts.StreamingTTSProvider):
         sample_rate = 24000
@@ -187,7 +274,12 @@ def test_streamer_path_applies_symbol_bearing_pronunciation_before_normalization
             yield b"\x01\x00" * 10
 
     sd, _ = _sd_mock()
-    q = _drain_queue(["Our R&D team shipped."])
+    raw_reply = (
+        "```text\n"
+        "⚠️ File-mutation verifier: literal documentation sample.\n"
+        "```Our R&D team shipped."
+    )
+    q = _drain_queue([raw_reply])
     stop, done = threading.Event(), threading.Event()
     config = {
         "provider": "openai",
@@ -208,9 +300,64 @@ def test_streamer_path_applies_symbol_bearing_pronunciation_before_normalization
         patch.object(tts_tool, "_import_sounddevice", return_value=sd),
         patch.object(tts_tool.platform, "system", return_value="Linux"),
     ):
-        tts_tool.stream_tts_to_speaker(q, stop, done)
+        tts_tool.stream_tts_to_speaker(
+            q,
+            stop,
+            done,
+            display_callback=displayed.append,
+        )
 
     assert seen == ["Our Research and Development team shipped."]
+    assert displayed == [raw_reply]
+    assert done.is_set()
+
+
+def test_streamer_pronunciation_collision_does_not_suppress_raw_display(monkeypatch):
+    from tools import tts_tool
+
+    spoken = []
+    displayed = []
+
+    class _Fake(ts.StreamingTTSProvider):
+        sample_rate = 24000
+        channels = 1
+
+        @staticmethod
+        def available():
+            return True
+
+        def stream(self, text):
+            spoken.append(text)
+            yield b"\x01\x00" * 10
+
+    sd, _ = _sd_mock()
+    q = _drain_queue(["Alpha is definitely here. Beta is definitely here."])
+    stop, done = threading.Event(), threading.Event()
+    config = {
+        "provider": "openai",
+        "pronunciation": {
+            "substitutions": {"Alpha": "Same", "Beta": "Same"},
+        },
+    }
+
+    with (
+        patch.object(tts_tool, "_load_tts_config", return_value=config),
+        patch(
+            "tools.tts_streaming.resolve_streaming_provider",
+            return_value=_Fake({}, {}),
+        ),
+        patch.object(tts_tool, "_import_sounddevice", return_value=sd),
+        patch.object(tts_tool.platform, "system", return_value="Linux"),
+    ):
+        tts_tool.stream_tts_to_speaker(
+            q,
+            stop,
+            done,
+            display_callback=displayed.append,
+        )
+
+    assert spoken == ["Same is definitely here."]
+    assert displayed == ["Alpha is definitely here. ", "Beta is definitely here."]
     assert done.is_set()
 
 
@@ -246,6 +393,71 @@ def test_sync_fallback_preserves_symbols_for_single_pronunciation_pass(monkeypat
         tts_tool.stream_tts_to_speaker(q, stop, done)
 
     assert generated.call_args[0][0] == "Our Research and Development team shipped."
+    assert done.is_set()
+
+
+def test_sync_fallback_keeps_pronunciation_phrase_across_queue_deltas(monkeypatch):
+    from tools import tts_tool
+
+    config = {
+        "provider": "openai",
+        "openai": {},
+        "pronunciation": {
+            "substitutions": {"Dr. Smith": "Doctor Smith"},
+        },
+    }
+    generated = MagicMock()
+    q = _drain_queue([
+        "Please book an appointment with Dr. ",
+        "Smith tomorrow.",
+    ])
+    stop, done = threading.Event(), threading.Event()
+
+    with (
+        patch.object(tts_tool, "_load_tts_config", return_value=config),
+        patch.object(tts_tool, "_get_provider", return_value="openai"),
+        patch.object(tts_tool, "_resolve_command_provider_config", return_value=None),
+        patch.object(tts_tool, "_resolve_max_text_length", return_value=4096),
+        patch.object(tts_tool, "_generate_openai_tts", generated),
+        patch("tools.tts_streaming.resolve_streaming_provider", return_value=None),
+        patch("gateway.session_context.get_session_env", return_value=""),
+    ):
+        tts_tool.stream_tts_to_speaker(q, stop, done)
+
+    assert generated.call_args[0][0] == (
+        "Please book an appointment with Doctor Smith tomorrow."
+    )
+    assert done.is_set()
+
+
+def test_sync_fallback_does_not_idle_flush_incomplete_pronunciation(monkeypatch):
+    from tools import tts_tool
+
+    config = {
+        "provider": "openai",
+        "openai": {},
+        "pronunciation": {
+            "substitutions": {"Dr. Smith": "Doctor Smith"},
+        },
+    }
+    generated = MagicMock()
+    prefix = "Please book " + ("a very important appointment " * 5) + "with Dr. "
+    q = _IdleOnceQueue([prefix, _IDLE, "Smith tomorrow.", None])
+    stop, done = threading.Event(), threading.Event()
+
+    with (
+        patch.object(tts_tool, "_load_tts_config", return_value=config),
+        patch.object(tts_tool, "_get_provider", return_value="openai"),
+        patch.object(tts_tool, "_resolve_command_provider_config", return_value=None),
+        patch.object(tts_tool, "_resolve_max_text_length", return_value=4096),
+        patch.object(tts_tool, "_generate_openai_tts", generated),
+        patch("tools.tts_streaming.resolve_streaming_provider", return_value=None),
+        patch("gateway.session_context.get_session_env", return_value=""),
+    ):
+        tts_tool.stream_tts_to_speaker(q, stop, done)
+
+    generated.assert_called_once()
+    assert generated.call_args[0][0].endswith("with Doctor Smith tomorrow.")
     assert done.is_set()
 
 

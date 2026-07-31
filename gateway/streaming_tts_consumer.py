@@ -79,7 +79,9 @@ class StreamingTTSConsumer:
         # Resolve the streaming provider once. If unavailable, the consumer is
         # inactive and the gateway falls back to whole-file TTS.
         self._streamer = resolve_streaming_provider(tts_config)
-        self._chunker = SentenceChunker()
+        self._chunker = SentenceChunker(
+            pronunciation_substitutions=self._pronunciation_substitutions,
+        )
 
         if self._streamer is not None:
             self._audio_format = AudioFormat(
@@ -104,9 +106,6 @@ class StreamingTTSConsumer:
         self._suppress_whole_file = False
         self._task: Optional[asyncio.Task] = None
         self._lock = threading.Lock()
-
-        # Pre-allocate the strip-markdown helper lazily to avoid import cycles.
-        self._strip_markdown = None
 
     # ------------------------------------------------------------------
     # Public properties
@@ -322,15 +321,15 @@ class StreamingTTSConsumer:
         if self._handle is None or self._handle.aborted:
             return
 
-        # Apply only the pronunciation rewrite here, before the existing
-        # per-clause cleanup.  Running the full spoken-text pipeline a second
-        # time would duplicate normalization and could alter chunk boundaries.
-        from tools.tts_text_normalize import apply_pronunciation_substitutions
-        clause = apply_pronunciation_substitutions(
+        # The chunker removed protected blocks and kept configured phrases
+        # intact across sentence boundaries. Apply pronunciation once, then
+        # finish shared Markdown/symbol cleanup.
+        from tools.tts_text_normalize import prepare_spoken_text
+        cleaned = prepare_spoken_text(
             clause,
-            self._pronunciation_substitutions,
+            max_chars=None,
+            pronunciation_substitutions=self._pronunciation_substitutions,
         )
-        cleaned = self._strip_markdown_for_tts(clause)
         if not cleaned or not cleaned.strip():
             return
 
@@ -365,16 +364,6 @@ class StreamingTTSConsumer:
             return True, next(iterator)
         except StopIteration:
             return False, None
-
-    def _strip_markdown_for_tts(self, text: str) -> str:
-        """Lazy-import and apply the TTS markdown stripper."""
-        if self._strip_markdown is None:
-            try:
-                from tools.tts_tool import _strip_markdown_for_tts as _strip
-                self._strip_markdown = _strip
-            except ImportError:
-                self._strip_markdown = lambda t: t  # noqa: E731
-        return self._strip_markdown(text).strip()
 
     async def _safe_abort(self, reason: str) -> None:
         """Abort the adapter stream, swallowing errors (idempotent)."""
