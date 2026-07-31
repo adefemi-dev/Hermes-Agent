@@ -1143,9 +1143,27 @@ def init_agent(
             elif base_url_host_matches(effective_base, "api.routermint.com"):
                 client_kwargs["default_headers"] = _ra()._routermint_headers()
             elif base_url_host_matches(effective_base, "githubcopilot.com"):
+                # Exchange a raw GitHub token (ghu_/ghp_/github_pat_) for a
+                # short-lived Copilot JWT before constructing the client.
+                # The CLI/gateway credential pool stores the raw token; the
+                # "no explicit creds" path (resolve_provider_client) already
+                # calls exchange_copilot_token internally, but the explicit
+                # path does not — so we exchange here to ensure both paths
+                # always send a proper Copilot JWT as the Bearer credential.
+                try:
+                    from hermes_cli.copilot_auth import get_copilot_api_token
+                    _exchanged_key, _exchanged_url = get_copilot_api_token(api_key)
+                    if _exchanged_key and _exchanged_key != api_key:
+                        api_key = _exchanged_key
+                        client_kwargs["api_key"] = api_key
+                        if _exchanged_url:
+                            effective_base = _exchanged_url
+                            client_kwargs["base_url"] = _exchanged_url
+                except Exception:
+                    pass
                 from hermes_cli.models import copilot_default_headers
 
-                client_kwargs["default_headers"] = copilot_default_headers()
+                client_kwargs["default_headers"] = copilot_default_headers(is_agent_turn=False)
             elif base_url_host_matches(effective_base, "api.kimi.com"):
                 client_kwargs["default_headers"] = {
                     "User-Agent": "claude-code/0.1.0",

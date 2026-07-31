@@ -5164,6 +5164,19 @@ class AIAgent:
 
         new_token = new_token.strip()
 
+        # Exchange raw GitHub token for a short-lived Copilot JWT so the
+        # refreshed client sends a proper Bearer credential (not the raw
+        # ghu_/ghp_ token, which routes to the wrong integrator).
+        try:
+            from hermes_cli.copilot_auth import get_copilot_api_token
+            _exchanged_key, _exchanged_url = get_copilot_api_token(new_token)
+            if _exchanged_key:
+                new_token = _exchanged_key
+                if _exchanged_url:
+                    self.base_url = _exchanged_url
+        except Exception as exc:
+            logger.debug("Copilot token exchange during refresh failed: %s", exc)
+
         self.api_key = new_token
         self._client_kwargs["api_key"] = self.api_key
         self._client_kwargs["base_url"] = self.base_url
