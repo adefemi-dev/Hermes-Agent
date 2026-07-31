@@ -487,4 +487,3 @@ async def test_context_all_appends_expanded_listings():
     # Expanded view drops the hint
     assert "Use /context all" not in result
 
-
