@@ -25,15 +25,82 @@ from hermes_cli.urllib_security import open_credentialed_url
 # Check (error 1010) don't reject the default ``Python-urllib/*`` signature.
 _HERMES_USER_AGENT = f"hermes-cli/{_HERMES_VERSION}"
 
-COPILOT_BASE_URL = "https://api.githubcopilot.com"
+def _fetch_copilot_token_response(token: str) -> Optional[dict]:
+    """Fetch the Copilot token response to discover endpoints.
+    
+    The official Copilot token endpoint returns user-specific configuration,
+    including the actual API endpoints for their account (standard or enterprise).
+    
+    Args:
+        token: GitHub OAuth token or PAT with Copilot access
+        
+    Returns:
+        Parsed JSON response with endpoints, or None on error
+    """
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/copilot_internal/v2/token",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": _HERMES_USER_AGENT,
+                "Editor-Version": "vscode/1.104.1",
+                "Editor-Plugin-Version": "copilot/1.155.0",
+            },
+        )
+        response = open_credentialed_url(req, timeout=5.0)
+        data = json.loads(response.read().decode("utf-8"))
+        return data
+    except Exception:
+        return None
+
+def get_copilot_base_url(token: Optional[str] = None) -> str:
+    """Get the GitHub Copilot API base URL.
+    
+    Discovers the actual endpoint from the token response when possible.
+    For enterprise users, this returns their enterprise endpoint
+    (e.g., https://api.business.githubcopilot.com) automatically.
+    
+    Resolution order:
+    1. Extract from token response endpoints.api (dynamic, most reliable)
+    2. COPILOT_BASE_URL environment variable (manual override)
+    3. Standard endpoint https://api.githubcopilot.com (fallback)
+    
+    Args:
+        token: GitHub token to use for endpoint discovery. If not provided,
+               attempts to load from environment (COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN)
+    
+    Returns:
+        Base URL for Copilot API (e.g., https://api.githubcopilot.com or
+        https://api.business.githubcopilot.com for enterprise users)
+    """
+    # Try to discover endpoint from token response
+    if not token:
+        # Attempt to load token from environment (matches copilot_auth.py search order)
+        for env_var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+            token = os.getenv(env_var)
+            if token:
+                break
+    
+    if token:
+        token_response = _fetch_copilot_token_response(token)
+        if token_response and "endpoints" in token_response:
+            endpoints = token_response.get("endpoints", {})
+            if "api" in endpoints:
+                return endpoints["api"].rstrip("/")
+    
+    # Check environment variable override
+    env_url = os.getenv("COPILOT_BASE_URL")
+    if env_url:
+        return env_url.rstrip("/")
+    
+    # Default to standard Copilot API endpoint
+    return "https://api.githubcopilot.com"
+
+COPILOT_BASE_URL = get_copilot_base_url()
 COPILOT_MODELS_URL = f"{COPILOT_BASE_URL}/models"
 COPILOT_EDITOR_VERSION = "vscode/1.104.1"
 COPILOT_REASONING_EFFORTS_GPT5 = ["minimal", "low", "medium", "high"]
 COPILOT_REASONING_EFFORTS_O_SERIES = ["low", "medium", "high"]
-
-def _urlopen_model_catalog_request(req: urllib.request.Request, *, timeout: float):
-    """Open catalog requests without forwarding headers across origins."""
-    return open_credentialed_url(req, timeout=timeout)
 
 
 # Fallback OpenRouter snapshot used when the live catalog is unavailable.

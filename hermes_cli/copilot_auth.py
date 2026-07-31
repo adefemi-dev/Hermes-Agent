@@ -14,6 +14,16 @@ Credential search order (matching Copilot CLI behaviour):
   2. GH_TOKEN env var
   3. GITHUB_TOKEN env var
   4. gh auth token  CLI fallback
+
+Enterprise endpoints (automatic detection):
+  Hermes automatically detects enterprise GitHub Copilot endpoints by querying
+  the token endpoint (https://api.github.com/copilot_internal/v2/token).
+  The token response includes the user's actual API endpoint:
+    - Standard users: https://api.githubcopilot.com (automatically detected)
+    - Enterprise users: https://api.business.githubcopilot.com (automatically detected)
+    
+  No manual configuration required — enterprise users are detected automatically
+  when their token is provided. Optional override: set COPILOT_BASE_URL env var.
 """
 
 from __future__ import annotations

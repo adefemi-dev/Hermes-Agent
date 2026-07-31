@@ -3622,6 +3622,17 @@ OPTIONAL_ENV_VARS = {
         "password": True,
         "category": "tool",
     },
+    "COPILOT_BASE_URL": {
+        "description": "GitHub Copilot API base URL override (optional). "
+                       "By default, Hermes automatically detects enterprise vs. standard endpoints "
+                       "from the token response. Only set this if auto-detection fails or for testing. "
+                       "Examples: https://api.githubcopilot.com, https://api.business.githubcopilot.com",
+        "prompt": "Copilot base URL (leave empty for auto-detection)",
+        "url": "https://docs.github.com/en/copilot/getting-started-with-github-copilot",
+        "password": False,
+        "category": "provider",
+        "advanced": True,
+    },
 
     # ── Bundled skills (opt-in: only needed if the user uses that skill) ──
     # These use category="skill" (distinct from "tool") so the sandbox
