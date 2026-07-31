@@ -25,15 +25,82 @@ from hermes_cli.urllib_security import open_credentialed_url
 # Check (error 1010) don't reject the default ``Python-urllib/*`` signature.
 _HERMES_USER_AGENT = f"hermes-cli/{_HERMES_VERSION}"
 
-COPILOT_BASE_URL = "https://api.githubcopilot.com"
+def _fetch_copilot_token_response(token: str) -> Optional[dict]:
+    """Fetch the Copilot token response to discover endpoints.
+    
+    The official Copilot token endpoint returns user-specific configuration,
+    including the actual API endpoints for their account (standard or enterprise).
+    
+    Args:
+        token: GitHub OAuth token or PAT with Copilot access
+        
+    Returns:
+        Parsed JSON response with endpoints, or None on error
+    """
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/copilot_internal/v2/token",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": _HERMES_USER_AGENT,
+                "Editor-Version": "vscode/1.104.1",
+                "Editor-Plugin-Version": "copilot/1.155.0",
+            },
+        )
+        response = open_credentialed_url(req, timeout=5.0)
+        data = json.loads(response.read().decode("utf-8"))
+        return data
+    except Exception:
+        return None
+
+def get_copilot_base_url(token: Optional[str] = None) -> str:
+    """Get the GitHub Copilot API base URL.
+    
+    Discovers the actual endpoint from the token response when possible.
+    For enterprise users, this returns their enterprise endpoint
+    (e.g., https://api.business.githubcopilot.com) automatically.
+    
+    Resolution order:
+    1. Extract from token response endpoints.api (dynamic, most reliable)
+    2. COPILOT_BASE_URL environment variable (manual override)
+    3. Standard endpoint https://api.githubcopilot.com (fallback)
+    
+    Args:
+        token: GitHub token to use for endpoint discovery. If not provided,
+               attempts to load from environment (COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN)
+    
+    Returns:
+        Base URL for Copilot API (e.g., https://api.githubcopilot.com or
+        https://api.business.githubcopilot.com for enterprise users)
+    """
+    # Try to discover endpoint from token response
+    if not token:
+        # Attempt to load token from environment (matches copilot_auth.py search order)
+        for env_var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+            token = os.getenv(env_var)
+            if token:
+                break
+    
+    if token:
+        token_response = _fetch_copilot_token_response(token)
+        if token_response and "endpoints" in token_response:
+            endpoints = token_response.get("endpoints", {})
+            if "api" in endpoints:
+                return endpoints["api"].rstrip("/")
+    
+    # Check environment variable override
+    env_url = os.getenv("COPILOT_BASE_URL")
+    if env_url:
+        return env_url.rstrip("/")
+    
+    # Default to standard Copilot API endpoint
+    return "https://api.githubcopilot.com"
+
+COPILOT_BASE_URL = get_copilot_base_url()
 COPILOT_MODELS_URL = f"{COPILOT_BASE_URL}/models"
 COPILOT_EDITOR_VERSION = "vscode/1.104.1"
 COPILOT_REASONING_EFFORTS_GPT5 = ["minimal", "low", "medium", "high"]
 COPILOT_REASONING_EFFORTS_O_SERIES = ["low", "medium", "high"]
-
-def _urlopen_model_catalog_request(req: urllib.request.Request, *, timeout: float):
-    """Open catalog requests without forwarding headers across origins."""
-    return open_credentialed_url(req, timeout=timeout)
 
 
 # Fallback OpenRouter snapshot used when the live catalog is unavailable.
@@ -292,23 +359,27 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "copilot-acp",
     ],
     "copilot": [
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
         "gpt-5-mini",
         "gpt-5.3-codex",
-        "gpt-5.2-codex",
-        "gpt-4.1",
-        "gpt-4o",
-        "gpt-4o-mini",
-        "claude-sonnet-4.6",
         "claude-sonnet-5",
-        "claude-sonnet-4",
+        "claude-opus-4.8",
+        "claude-opus-4.8-fast",
+        "claude-opus-4.7",
+        "claude-opus-4.6",
+        "claude-opus-4.5",
+        "claude-sonnet-4.6",
         "claude-sonnet-4.5",
         "claude-haiku-4.5",
+        "gemini-3.5-flash",
         "gemini-3.1-pro-preview",
-        "gemini-3-pro-preview",
-        "gemini-3-flash-preview",
-        "gemini-2.5-pro",
+        "kimi-k2.7-code",
+        "mai-code-1-flash-picker",
     ],
     "gemini": [
         "gemini-3.1-pro-preview",
@@ -3825,6 +3896,36 @@ _COPILOT_MODEL_ALIASES = {
     "anthropic/claude-sonnet-4-0": "claude-sonnet-4",
     "anthropic/claude-sonnet-4-5": "claude-sonnet-4.5",
     "anthropic/claude-haiku-4-5": "claude-haiku-4.5",
+    # Newer Claude Opus models (Copilot catalog uses anthropic/ prefix)
+    "anthropic/claude-opus-4.8": "claude-opus-4.8",
+    "anthropic/claude-opus-4.8-fast": "claude-opus-4.8-fast",
+    "anthropic/claude-opus-4.7": "claude-opus-4.7",
+    "claude-opus-4.8": "claude-opus-4.8",
+    "claude-opus-4.8-fast": "claude-opus-4.8-fast",
+    "claude-opus-4.7": "claude-opus-4.7",
+    # Dash-notation for newer Opus models
+    "claude-opus-4-8": "claude-opus-4.8",
+    "claude-opus-4-8-fast": "claude-opus-4.8-fast",
+    "claude-opus-4-7": "claude-opus-4.7",
+    "anthropic/claude-opus-4-8": "claude-opus-4.8",
+    "anthropic/claude-opus-4-8-fast": "claude-opus-4.8-fast",
+    "anthropic/claude-opus-4-7": "claude-opus-4.7",
+    # Claude Opus 4.5
+    "anthropic/claude-opus-4.5": "claude-opus-4.5",
+    "anthropic/claude-opus-4-5": "claude-opus-4.5",
+    "claude-opus-4.5": "claude-opus-4.5",
+    "claude-opus-4-5": "claude-opus-4.5",
+    # Dash-notation for Sonnet models
+    "claude-sonnet-5": "claude-sonnet-5",
+    "anthropic/claude-sonnet-5": "claude-sonnet-5",
+    # Google Gemini models (Copilot catalog uses google/ prefix)
+    "google/gemini-3.5-flash": "gemini-3.5-flash",
+    "google/gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
+    "gemini-3.5-flash": "gemini-3.5-flash",
+    "gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
+    # Kimi and MAI models
+    "kimi-k2.7-code": "kimi-k2.7-code",
+    "mai-code-1-flash-picker": "mai-code-1-flash-picker",
 }
 
 
@@ -4796,6 +4897,48 @@ def validate_requested_model(
             "recognized": False,
             "message": message,
         }
+
+    # Copilot: validate using the alias-aware catalog so vendor-prefixed IDs
+    # (e.g. anthropic/claude-opus-4.8 → claude-opus-4.8) compare correctly
+    # against the bare names users type.  Without this, the generic
+    # fetch_api_models path returns raw prefixed IDs, the bare name misses,
+    # and fuzzy matching silently downgrades to an older model.
+    if normalized in {"copilot", "copilot-acp"}:
+        try:
+            catalog_models = provider_model_ids(normalized)
+        except Exception:
+            catalog_models = []
+        if catalog_models:
+            if requested_for_lookup in set(catalog_models):
+                return {
+                    "accepted": True,
+                    "persist": True,
+                    "recognized": True,
+                    "message": None,
+                }
+            auto = get_close_matches(requested_for_lookup, catalog_models, n=1, cutoff=0.9)
+            if auto:
+                return {
+                    "accepted": True,
+                    "persist": True,
+                    "recognized": True,
+                    "corrected_model": auto[0],
+                    "message": f"Auto-corrected `{requested}` → `{auto[0]}`",
+                }
+            suggestions = get_close_matches(requested_for_lookup, catalog_models, n=3, cutoff=0.5)
+            suggestion_text = ""
+            if suggestions:
+                suggestion_text = "\n  Similar models: " + ", ".join(f"`{s}`" for s in suggestions)
+            return {
+                "accepted": True,
+                "persist": True,
+                "recognized": False,
+                "message": (
+                    f"Note: `{requested}` was not found in the Copilot model listing. "
+                    "It may still work if your account has access to a newer or gated model."
+                    f"{suggestion_text}"
+                ),
+            }
 
     # Providers with non-standard catalog validation — /v1/models probing is not the right path.
     if normalized in {"openai-codex", "xai-oauth"}:
