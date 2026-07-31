@@ -83,6 +83,337 @@ class _FakeBlueBubblesRequest:
         return self._body
 
 
+class TestBlueBubblesDuplicateDelivery:
+    @pytest.mark.asyncio
+    async def test_v019_new_and_updated_chat_variants_dispatch_once(self, monkeypatch):
+        """Regression for #30708/#34372 as reproduced on Hermes v0.19.0."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        handled = []
+
+        async def fake_handle_message(event):
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        app = web.Application()
+        app.router.add_post("/bluebubbles-webhook", adapter._handle_webhook)
+
+        async with TestClient(TestServer(app)) as client:
+            first = await client.post(
+                "/bluebubbles-webhook?password=secret",
+                json={
+                    "type": "new-message",
+                    "data": {
+                        "guid": "v019-msg-1",
+                        "text": "approve",
+                        "chatGuid": "any;-;+15555550100",
+                        "chatIdentifier": "+15555550100",
+                        "handle": {"address": "+15555550100"},
+                        "isFromMe": False,
+                    },
+                },
+            )
+            second = await client.post(
+                "/bluebubbles-webhook?password=secret",
+                json={
+                    "type": "updated-message",
+                    "data": {
+                        "guid": "v019-msg-1",
+                        "text": "approve",
+                        "chatIdentifier": "+15555550100",
+                        "handle": {"address": "+15555550100"},
+                        "isFromMe": False,
+                    },
+                },
+            )
+            await asyncio.sleep(0)
+
+        assert first.status == 200
+        assert second.status == 200
+        assert [(event.message_id, event.text) for event in handled] == [
+            ("v019-msg-1", "approve")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_guid_is_dropped_but_same_text_new_guid_is_kept(
+        self, monkeypatch
+    ):
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        handled = []
+
+        async def fake_handle_message(event):
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "duplicate-guid-1",
+                "text": "hello",
+                "chatIdentifier": "user@example.com",
+                "handle": {"address": "user@example.com"},
+                "isFromMe": False,
+            },
+        }
+
+        first = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        second = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        distinct = {**payload, "data": {**payload["data"], "guid": "duplicate-guid-2"}}
+        third = await adapter._handle_webhook(_FakeBlueBubblesRequest(distinct))
+        await asyncio.sleep(0)
+
+        assert first.status == 200
+        assert second.status == 200
+        assert third.status == 200
+        assert [event.message_id for event in handled] == [
+            "duplicate-guid-1",
+            "duplicate-guid-2",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_failed_handoff_releases_guid_for_redelivery(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        attempts = 0
+        handled = []
+
+        async def flaky_handle_message(event):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient handoff failure")
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "handle_message", flaky_handle_message)
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "retry-guid-1",
+                "text": "retry me",
+                "chatIdentifier": "user@example.com",
+                "handle": {"address": "user@example.com"},
+                "isFromMe": False,
+            },
+        }
+
+        first = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        second = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+
+        assert first.status == 503
+        assert second.status == 200
+        assert attempts == 2
+        assert [event.message_id for event in handled] == ["retry-guid-1"]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_handoff_releases_guid_for_redelivery(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        attempts = 0
+
+        async def cancelled_once(event):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(adapter, "handle_message", cancelled_once)
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "cancelled-guid-1",
+                "text": "retry after cancellation",
+                "chatIdentifier": "user@example.com",
+                "handle": {"address": "user@example.com"},
+                "isFromMe": False,
+            },
+        }
+
+        with pytest.raises(asyncio.CancelledError):
+            await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        retry = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+
+        assert retry.status == 200
+        assert attempts == 2
+
+    @pytest.mark.asyncio
+    async def test_single_delivery_retries_attachment_and_preserves_caption(
+        self, monkeypatch
+    ):
+        """BlueBubbles does not redeliver a webhook after a non-2xx response."""
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        attempts = 0
+        handled = []
+
+        async def failed_download(attachment_guid, metadata):
+            nonlocal attempts
+            attempts += 1
+            return None
+
+        async def fake_handle_message(event):
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "_download_attachment", failed_download)
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        monkeypatch.setattr(
+            "gateway.platforms.bluebubbles._ATTACHMENT_RETRY_DELAYS", (0, 0)
+        )
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "attachment-guid-1",
+                "text": "image caption",
+                "chatIdentifier": "user@example.com",
+                "handle": {"address": "user@example.com"},
+                "isFromMe": False,
+                "attachments": [
+                    {
+                        "guid": "file-guid-1",
+                        "mimeType": "image/png",
+                        "transferName": "image.png",
+                    }
+                ],
+            },
+        }
+
+        response = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+
+        assert response.status == 200
+        assert attempts == 3
+        assert [(event.text, event.media_urls) for event in handled] == [
+            ("image caption", [])
+        ]
+
+    @pytest.mark.asyncio
+    async def test_single_delivery_recovers_attachment_on_internal_retry(
+        self, monkeypatch
+    ):
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        attempts = 0
+        handled = []
+
+        async def transient_download(attachment_guid, metadata):
+            nonlocal attempts
+            attempts += 1
+            return None if attempts == 1 else "/tmp/recovered-image.png"
+
+        async def fake_handle_message(event):
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "_download_attachment", transient_download)
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        monkeypatch.setattr(
+            "gateway.platforms.bluebubbles._ATTACHMENT_RETRY_DELAYS", (0, 0)
+        )
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "attachment-guid-recovered",
+                "text": "recovered caption",
+                "chatIdentifier": "user@example.com",
+                "handle": {"address": "user@example.com"},
+                "attachments": [
+                    {"guid": "transient-file", "mimeType": "image/png"},
+                ],
+            },
+        }
+
+        response = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+
+        assert response.status == 200
+        assert attempts == 2
+        assert [(event.text, event.media_urls) for event in handled] == [
+            ("recovered caption", ["/tmp/recovered-image.png"])
+        ]
+
+    @pytest.mark.asyncio
+    async def test_single_delivery_preserves_successful_attachment_siblings(
+        self, monkeypatch
+    ):
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        attempts = {"good-file": 0, "bad-file": 0}
+        handled = []
+
+        async def partial_download(attachment_guid, metadata):
+            attempts[attachment_guid] += 1
+            if attachment_guid == "good-file":
+                return "/tmp/good-image.png"
+            return None
+
+        async def fake_handle_message(event):
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "_download_attachment", partial_download)
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        monkeypatch.setattr(
+            "gateway.platforms.bluebubbles._ATTACHMENT_RETRY_DELAYS", (0, 0)
+        )
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "attachment-guid-2",
+                "text": "two files",
+                "chatIdentifier": "user@example.com",
+                "handle": {"address": "user@example.com"},
+                "isFromMe": False,
+                "attachments": [
+                    {"guid": "good-file", "mimeType": "image/png"},
+                    {"guid": "bad-file", "mimeType": "application/pdf"},
+                ],
+            },
+        }
+
+        response = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+
+        assert response.status == 200
+        assert attempts == {"good-file": 1, "bad-file": 3}
+        assert [(event.text, event.media_urls) for event in handled] == [
+            ("two files", ["/tmp/good-image.png"])
+        ]
+
+    @pytest.mark.asyncio
+    async def test_single_delivery_acknowledges_unrecoverable_attachment_only_message(
+        self, monkeypatch
+    ):
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        attempts = 0
+        handled = []
+
+        async def failed_download(attachment_guid, metadata):
+            nonlocal attempts
+            attempts += 1
+            return None
+
+        async def fake_handle_message(event):
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "_download_attachment", failed_download)
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        monkeypatch.setattr(
+            "gateway.platforms.bluebubbles._ATTACHMENT_RETRY_DELAYS", (0, 0)
+        )
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "attachment-guid-3",
+                "text": "",
+                "chatIdentifier": "user@example.com",
+                "handle": {"address": "user@example.com"},
+                "isFromMe": False,
+                "attachments": [
+                    {"guid": "bad-file", "mimeType": "image/png"},
+                ],
+            },
+        }
+
+        response = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+
+        assert response.status == 200
+        assert attempts == 3
+        assert [(event.text, event.media_urls) for event in handled] == [
+            ("(attachment unavailable)", [])
+        ]
+
+
 class TestBlueBubblesMentionGating:
     @pytest.mark.asyncio
     async def test_group_message_without_mention_is_acknowledged_and_skipped(self, monkeypatch):

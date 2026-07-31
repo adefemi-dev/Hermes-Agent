@@ -32,7 +32,11 @@ from gateway.platforms.base import (
     cache_document_from_bytes,
 )
 from .media_cache import ext_for_mime
-from gateway.platforms.helpers import compile_mention_patterns, strip_markdown
+from gateway.platforms.helpers import (
+    MessageDeduplicator,
+    compile_mention_patterns,
+    strip_markdown,
+)
 
 # Historical BlueBubbles mime→ext maps, preserved verbatim as overrides for
 # the shared dispatch in gateway.platforms.media_cache. Both maps are
@@ -90,8 +94,15 @@ _TAPBACK_REMOVED = {
     3003: "laugh", 3004: "emphasize", 3005: "question",
 }
 
-# Webhook event types that carry user messages
-_MESSAGE_EVENTS = {"new-message", "message", "updated-message"}
+# Only new-message (plus the legacy message alias) starts an agent turn.
+# BlueBubbles emits updated-message for receipt, delivery, and attachment state
+# changes, often with a different chat GUID shape for the same iMessage.
+_MESSAGE_EVENTS = {"new-message", "message"}
+
+# BlueBubbles sends each webhook once and only logs non-2xx responses. Retry
+# attachment downloads inside that one delivery rather than relying on the
+# provider to redeliver the webhook.
+_ATTACHMENT_RETRY_DELAYS = (0.25, 0.75)
 
 # Log redaction patterns
 _PHONE_RE = re.compile(r"\+?\d{7,15}")
@@ -178,6 +189,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         self._private_api_enabled: Optional[bool] = None
         self._helper_connected: bool = False
         self._guid_cache: OrderedDict[str, str] = OrderedDict()
+        self._message_dedup = MessageDeduplicator(ttl_seconds=300)
+        self._inflight_message_ids: Dict[str, asyncio.Future] = {}
 
     # ------------------------------------------------------------------
     # API helpers
@@ -844,6 +857,20 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             )
             return None
 
+    async def _download_attachment_with_retries(
+        self, att_guid: str, att_meta: Dict[str, Any]
+    ) -> Optional[str]:
+        """Bound retries to the provider's single webhook delivery."""
+        cached = await self._download_attachment(att_guid, att_meta)
+        if cached:
+            return cached
+        for delay in _ATTACHMENT_RETRY_DELAYS:
+            await asyncio.sleep(delay)
+            cached = await self._download_attachment(att_guid, att_meta)
+            if cached:
+                return cached
+        return None
+
     # ------------------------------------------------------------------
     # Webhook handling
     # ------------------------------------------------------------------
@@ -861,6 +888,37 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if isinstance(payload.get("message"), dict):
             return payload.get("message")
         return payload if isinstance(payload, dict) else None
+
+    def _claim_inbound_message(
+        self, message_id: str
+    ) -> tuple[Optional[asyncio.Future], bool]:
+        """Reserve a GUID, or return the existing in-flight outcome."""
+        if self._message_dedup.contains(message_id):
+            return None, False
+        existing = self._inflight_message_ids.get(message_id)
+        if existing is not None:
+            return existing, False
+        claim = asyncio.get_running_loop().create_future()
+        self._inflight_message_ids[message_id] = claim
+        return claim, True
+
+    def _finish_inbound_claim(
+        self,
+        message_id: Optional[str],
+        claim: Optional[asyncio.Future],
+        *,
+        accepted: bool,
+    ) -> None:
+        """Commit a successful handoff, or release a failed reservation."""
+        if not message_id or claim is None:
+            return
+        if self._inflight_message_ids.get(message_id) is not claim:
+            return
+        self._inflight_message_ids.pop(message_id, None)
+        if accepted:
+            self._message_dedup.is_duplicate(message_id)
+        if not claim.done():
+            claim.set_result(accepted)
 
     @staticmethod
     def _value(*candidates: Any) -> Optional[str]:
@@ -923,6 +981,24 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         }:
             return web.Response(text="ok")
 
+        message_id = self._value(
+            record.get("guid"),
+            record.get("messageGuid"),
+            record.get("id"),
+        )
+        claim: Optional[asyncio.Future] = None
+        if message_id:
+            claim, is_owner = self._claim_inbound_message(message_id)
+            if claim is None:
+                logger.info("[bluebubbles] duplicate inbound message ignored")
+                return web.Response(text="ok")
+            if not is_owner:
+                accepted = await asyncio.shield(claim)
+                return web.Response(
+                    text="ok" if accepted else "handoff unavailable",
+                    status=200 if accepted else 503,
+                )
+
         text = (
             self._value(
                 record.get("text"), record.get("message"), record.get("body")
@@ -932,16 +1008,26 @@ class BlueBubblesAdapter(BasePlatformAdapter):
 
         # --- Inbound attachment handling ---
         attachments = record.get("attachments") or []
+        if not isinstance(attachments, list):
+            self._finish_inbound_claim(message_id, claim, accepted=False)
+            return web.json_response({"error": "invalid attachments"}, status=400)
         media_urls: List[str] = []
         media_types: List[str] = []
         msg_type = MessageType.TEXT
+        attachment_failed = False
 
-        for att in attachments:
-            att_guid = att.get("guid", "")
-            if not att_guid:
-                continue
-            cached = await self._download_attachment(att_guid, att)
-            if cached:
+        try:
+            for att in attachments:
+                if not isinstance(att, dict):
+                    attachment_failed = True
+                    continue
+                att_guid = att.get("guid", "")
+                if not att_guid:
+                    continue
+                cached = await self._download_attachment_with_retries(att_guid, att)
+                if not cached:
+                    attachment_failed = True
+                    continue
                 mime = (att.get("mimeType") or "").lower()
                 media_urls.append(cached)
                 media_types.append(mime)
@@ -955,6 +1041,19 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                     msg_type = MessageType.VIDEO
                 else:
                     msg_type = MessageType.DOCUMENT
+        except asyncio.CancelledError:
+            self._finish_inbound_claim(message_id, claim, accepted=False)
+            raise
+        except Exception:
+            self._finish_inbound_claim(message_id, claim, accepted=False)
+            logger.exception("[bluebubbles] inbound attachment processing failed")
+            return web.Response(text="attachment unavailable", status=503)
+
+        if attachment_failed:
+            logger.warning(
+                "[bluebubbles] one or more inbound attachments remained unavailable "
+                "after bounded retries; preserving recoverable message content"
+            )
 
         # With multiple attachments, prefer PHOTO if any images present
         if len(media_urls) > 1:
@@ -964,6 +1063,11 @@ class BlueBubblesAdapter(BasePlatformAdapter):
 
         if not text and media_urls:
             text = "(attachment)"
+        if attachments and not text and not media_urls:
+            # BlueBubbles will not redeliver this webhook. Preserve the user
+            # turn even when every attachment remains unavailable so the agent
+            # can acknowledge the failed media instead of silently losing it.
+            text = "(attachment unavailable)"
         # --- End attachment handling ---
 
         chat_guid = self._value(
@@ -1000,6 +1104,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if not (chat_guid or chat_identifier) and sender:
             chat_identifier = sender
         if not sender or not (chat_guid or chat_identifier) or not text:
+            self._finish_inbound_claim(message_id, claim, accepted=False)
             return web.json_response({"error": "missing message fields"}, status=400)
 
         session_chat_id = chat_guid or chat_identifier
@@ -1009,36 +1114,44 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 logger.debug(
                     "[bluebubbles] ignoring group message (require_mention=true, no mention pattern matched)"
                 )
+                self._finish_inbound_claim(message_id, claim, accepted=True)
                 return web.Response(text="ok")
             text = self._clean_mention_text(text)
-        source = self.build_source(
-            chat_id=session_chat_id,
-            chat_name=chat_identifier or sender,
-            chat_type="group" if is_group else "dm",
-            user_id=sender,
-            user_name=sender,
-            chat_id_alt=chat_identifier,
-        )
-        event = MessageEvent(
-            text=text,
-            message_type=msg_type,
-            source=source,
-            raw_message=payload,
-            message_id=self._value(
-                record.get("guid"),
-                record.get("messageGuid"),
-                record.get("id"),
-            ),
-            reply_to_message_id=self._value(
-                record.get("threadOriginatorGuid"),
-                record.get("associatedMessageGuid"),
-            ),
-            media_urls=media_urls,
-            media_types=media_types,
-        )
-        task = asyncio.create_task(self.handle_message(event))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        try:
+            source = self.build_source(
+                chat_id=session_chat_id,
+                chat_name=chat_identifier or sender,
+                chat_type="group" if is_group else "dm",
+                user_id=sender,
+                user_name=sender,
+                chat_id_alt=chat_identifier,
+            )
+            event = MessageEvent(
+                text=text,
+                message_type=msg_type,
+                source=source,
+                raw_message=payload,
+                message_id=message_id,
+                reply_to_message_id=self._value(
+                    record.get("threadOriginatorGuid"),
+                    record.get("associatedMessageGuid"),
+                ),
+                media_urls=media_urls,
+                media_types=media_types,
+            )
+            # BasePlatformAdapter.handle_message returns after accepting the
+            # handoff and spawning agent work; awaiting it lets us release a
+            # failed claim without waiting for the agent turn itself.
+            await self.handle_message(event)
+        except asyncio.CancelledError:
+            self._finish_inbound_claim(message_id, claim, accepted=False)
+            raise
+        except Exception:
+            self._finish_inbound_claim(message_id, claim, accepted=False)
+            logger.exception("[bluebubbles] failed to hand off inbound message")
+            return web.Response(text="handoff unavailable", status=503)
+
+        self._finish_inbound_claim(message_id, claim, accepted=True)
 
         # Fire-and-forget read receipt
         if self.send_read_receipts and session_chat_id:
