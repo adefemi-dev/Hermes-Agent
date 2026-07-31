@@ -4670,7 +4670,7 @@ class AIAgent:
     def _copilot_headers_for_request(self, *, is_vision: bool) -> dict:
         from hermes_cli.copilot_auth import copilot_request_headers
 
-        return copilot_request_headers(is_agent_turn=True, is_vision=is_vision)
+        return copilot_request_headers(is_agent_turn=False, is_vision=is_vision)
 
     # Close reasons the request workers' own ``finally`` unwind reports for
     # a request that produced a response — the only closes that both come
@@ -5249,7 +5249,7 @@ class AIAgent:
         elif base_url_host_matches(base_url, "githubcopilot.com"):
             from hermes_cli.models import copilot_default_headers
 
-            self._client_kwargs["default_headers"] = copilot_default_headers()
+            self._client_kwargs["default_headers"] = copilot_default_headers(is_agent_turn=False)
         elif base_url_host_matches(base_url, "api.kimi.com"):
             self._client_kwargs["default_headers"] = {"User-Agent": "claude-code/0.1.0"}
         elif base_url_host_matches(base_url, "portal.qwen.ai"):
