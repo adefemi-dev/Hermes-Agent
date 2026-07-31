@@ -894,6 +894,81 @@ class TestWebServerEndpoints:
             Platform._value2member_map_.pop("pseudofake", None)
             Platform._member_map_.pop("PSEUDOFAKE", None)
 
+    def test_email_reply_policy_fields_have_dashboard_controls(self):
+        resp = self.client.get("/api/messaging/platforms")
+        assert resp.status_code == 200
+        platforms = {row["id"]: row for row in resp.json()["platforms"]}
+        fields = {
+            field["key"]: field for field in platforms["email"]["env_vars"]
+        }
+
+        assert fields["EMAIL_AUTO_REPLY_PROMOTIONS"]["input_type"] == "boolean"
+        assert fields["EMAIL_AUTO_REPLY_PROMOTIONS"]["current_value"] == "false"
+        assert fields["EMAIL_FORCE_REPLY_KEYWORDS"]["input_type"] == "textarea"
+        assert fields["EMAIL_NO_REPLY_KEYWORDS"]["input_type"] == "textarea"
+        assert (
+            fields["EMAIL_REQUIRE_STRUCTURED_RESPONSE"]["current_value"] == "true"
+        )
+
+    def test_email_reply_keywords_round_trip_unicode(self):
+        must_reply_input = "紧急+发票\n\n请尽快回复"
+        no_reply_input = "推广\r\n验证码"
+        must_reply = "紧急+发票;请尽快回复"
+        no_reply = "推广;验证码"
+
+        saved = self.client.put(
+            "/api/messaging/platforms/email",
+            json={
+                "env": {
+                    "EMAIL_FORCE_REPLY_KEYWORDS": must_reply_input,
+                    "EMAIL_NO_REPLY_KEYWORDS": no_reply_input,
+                }
+            },
+        )
+        assert saved.status_code == 200
+
+        resp = self.client.get("/api/messaging/platforms")
+        assert resp.status_code == 200
+        platforms = {row["id"]: row for row in resp.json()["platforms"]}
+        fields = {
+            field["key"]: field for field in platforms["email"]["env_vars"]
+        }
+        assert fields["EMAIL_FORCE_REPLY_KEYWORDS"]["current_value"] == must_reply
+        assert fields["EMAIL_NO_REPLY_KEYWORDS"]["current_value"] == no_reply
+
+    def test_email_reply_keywords_reject_semantic_cross_list_duplicates(self):
+        saved = self.client.put(
+            "/api/messaging/platforms/email",
+            json={
+                "env": {
+                    "EMAIL_FORCE_REPLY_KEYWORDS": "Invoice + Overdue;urgent",
+                },
+                "clear_env": ["EMAIL_NO_REPLY_KEYWORDS"],
+            },
+        )
+        assert saved.status_code == 200
+
+        rejected = self.client.put(
+            "/api/messaging/platforms/email",
+            json={
+                "env": {
+                    "EMAIL_NO_REPLY_KEYWORDS": " overdue && invoice ",
+                }
+            },
+        )
+        assert rejected.status_code == 400
+        assert "cannot be both" in rejected.json()["detail"]
+
+        resp = self.client.get("/api/messaging/platforms")
+        platforms = {row["id"]: row for row in resp.json()["platforms"]}
+        fields = {
+            field["key"]: field for field in platforms["email"]["env_vars"]
+        }
+        assert fields["EMAIL_FORCE_REPLY_KEYWORDS"]["current_value"] == (
+            "Invoice + Overdue;urgent"
+        )
+        assert fields["EMAIL_NO_REPLY_KEYWORDS"]["current_value"] == ""
+
 
 
 
@@ -3516,5 +3591,3 @@ class TestDashboardComponentHealth:
         assert self.ws.DASHBOARD_HEALTH.selftest_status == "failing"
         assert self.ws.DASHBOARD_HEALTH.selftest_http_status == 500
         assert self.ws.DASHBOARD_HEALTH.snapshot()["status"] == "degraded"
-
-

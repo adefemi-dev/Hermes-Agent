@@ -13,11 +13,16 @@ Environment variables:
     EMAIL_PASSWORD      — Email password or app-specific password
     EMAIL_POLL_INTERVAL — Seconds between mailbox checks (default: 15)
     EMAIL_ALLOWED_USERS — Comma-separated list of allowed sender addresses
+    EMAIL_FORCE_REPLY_KEYWORDS — Must-reply keyword groups (semicolon / + syntax)
+    EMAIL_NO_REPLY_KEYWORDS — No-reply keyword groups (semicolon / + syntax)
+    EMAIL_REQUIRE_STRUCTURED_RESPONSE — Fail closed on malformed model decisions
+    EMAIL_AUTO_REPLY_* — Per-category opt-in switches (default: false)
 """
 
 import asyncio
 import email as email_lib
 import imaplib
+import json
 import logging
 import os
 import re
@@ -60,6 +65,266 @@ _AUTOMATED_HEADERS = {
     "X-Auto-Response-Suppress": lambda v: bool(v),
     "List-Unsubscribe": lambda v: bool(v),
 }
+
+# Rule-based categories are evaluated before the LLM.  Every category defaults
+# to "do not auto-reply"; operators explicitly opt a category into auto-reply
+# with the corresponding EMAIL_AUTO_REPLY_* switch.
+_CATEGORY_PATTERNS: Dict[str, Tuple[str, ...]] = {
+    "promotions": (
+        r"促销|优惠|折扣|推广|广告|营销|sale\b|discount|promo(?:tion)?|marketing",
+        r"限时|秒杀|满减|coupon|special\s+offer",
+    ),
+    "newsletters": (
+        r"newsletter|subscribe|unsubscribe|退订|订阅",
+        r"mailing\s+list|digest\b|简报",
+    ),
+    "transactions": (
+        r"订单.*(?:已发[货送]|确认|完成)|order.*(?:shipped|confirmed|dispatched|delivered)",
+        r"运单号|tracking\s*(?:number|no|#)",
+        r"(?:支付|付款|扣款).*成功|payment\s*(?:received|confirmed|successful)",
+        r"invoice|receipt|收据|发票",
+    ),
+    "security": (
+        r"验证码|verification\s*code|security\s*code|one[- ]time\s*(?:code|password)",
+        r"登录验证|login\s*verification|password\s+reset|重置密码",
+        r"安全提醒|security\s+alert|new\s+sign[- ]in",
+    ),
+    "social": (
+        r"(?:新消息|new\s+message|mentioned\s+you)",
+        r"(?:关注|点赞|评论|followed|liked|commented)",
+        r"friend\s+request|好友请求",
+    ),
+    "calendar": (
+        r"(?:日程|会议|活动).*(?:提醒|邀请)|calendar\s+(?:invite|notification)",
+        r"(?:reminder|upcoming).*(?:meeting|event|appointment)",
+    ),
+    "reports": (
+        r"(?:日报|周报|月报|季报|年度报告)",
+        r"(?:daily|weekly|monthly|quarterly)\s+(?:report|summary|digest)",
+    ),
+}
+
+_CATEGORY_SWITCHES = {
+    "promotions": "EMAIL_AUTO_REPLY_PROMOTIONS",
+    "newsletters": "EMAIL_AUTO_REPLY_NEWSLETTERS",
+    "transactions": "EMAIL_AUTO_REPLY_TRANSACTIONS",
+    "security": "EMAIL_AUTO_REPLY_SECURITY",
+    "social": "EMAIL_AUTO_REPLY_SOCIAL",
+    "calendar": "EMAIL_AUTO_REPLY_CALENDAR",
+    "reports": "EMAIL_AUTO_REPLY_REPORTS",
+}
+
+_CATEGORY_MODEL_POLICY = {
+    "promotions": "promotional, advertising, discount, coupon, or marketing mail",
+    "newsletters": "newsletters, mailing lists, subscriptions, or digests",
+    "transactions": "order, shipping, payment, invoice, receipt, or tracking notices",
+    "security": "verification codes, login alerts, password resets, or security notices",
+    "social": "social-network messages, mentions, follows, likes, or comments",
+    "calendar": "calendar invitations, reminders, meetings, events, or appointments",
+    "reports": "automated daily, weekly, monthly, quarterly, or recurring reports",
+}
+
+
+def _compile_patterns(patterns: List[str]) -> List[re.Pattern]:
+    """Compile operator-provided regexes without breaking mail polling."""
+    compiled: List[re.Pattern] = []
+    for pattern in patterns:
+        try:
+            compiled.append(re.compile(pattern, re.IGNORECASE))
+        except re.error as exc:
+            logger.warning("[Email] Ignoring invalid skip regex %r: %s", pattern, exc)
+    return compiled
+
+
+def _split_regex_patterns(raw: str) -> List[str]:
+    """Split legacy comma-separated or new semicolon/newline regex lists."""
+    return [
+        part.strip()
+        for part in re.split(r"[\n;,]+", raw or "")
+        if part.strip()
+    ]
+
+
+def _classify_email(subject: str, body: str) -> List[str]:
+    """Return all built-in message categories matching subject or body."""
+    combined = f"{subject}\n{body}".casefold()
+    return [
+        category
+        for category, patterns in _CATEGORY_PATTERNS.items()
+        if any(re.search(pattern, combined, re.IGNORECASE) for pattern in patterns)
+    ]
+
+
+def _parse_keyword_groups(raw: str) -> List[Tuple[str, ...]]:
+    """Parse ``;``/newline separated groups whose terms are joined by ``+``.
+
+    Each group is an OR alternative.  Every term inside one group must occur.
+    For example ``urgent;invoice+overdue`` matches either ``urgent`` or a
+    message containing both ``invoice`` and ``overdue``.
+    """
+    groups: List[Tuple[str, ...]] = []
+    for raw_group in re.split(r"[\n;]+", raw or ""):
+        terms = tuple(
+            term.strip().casefold()
+            for term in re.split(r"\s*(?:\+|&&)\s*", raw_group)
+            if term.strip()
+        )
+        if terms:
+            groups.append(terms)
+    return groups
+
+
+def _matching_keyword_group(text: str, raw_groups: str) -> Optional[Tuple[str, ...]]:
+    haystack = text.casefold()
+    for group in _parse_keyword_groups(raw_groups):
+        if all(term in haystack for term in group):
+            return group
+    return None
+
+
+def _model_blocked_category_policy(category_auto_reply: Dict[str, bool]) -> str:
+    """Serialize disabled heuristic categories for semantic model fallback."""
+    blocked = {
+        category: description
+        for category, description in _CATEGORY_MODEL_POLICY.items()
+        if not category_auto_reply.get(category, False)
+    }
+    return json.dumps(blocked, ensure_ascii=False)
+
+
+def _should_skip_email(
+    subject: str,
+    body: str,
+    *,
+    category_auto_reply: Optional[Dict[str, bool]] = None,
+    custom_skip_patterns: Optional[str] = None,
+) -> bool:
+    """Return whether deterministic filters should suppress the LLM.
+
+    ``category_auto_reply`` maps a category to its opt-in switch.  Missing
+    switches are false, preserving the safe default. ``EMAIL_SKIP_PATTERNS``
+    remains supported as an additional deny-only regex list.
+    """
+    enabled = category_auto_reply or {}
+    if any(not enabled.get(category, False) for category in _classify_email(subject, body)):
+        return True
+
+    raw_patterns = (
+        os.getenv("EMAIL_SKIP_PATTERNS", "")
+        if custom_skip_patterns is None
+        else custom_skip_patterns
+    )
+    combined = f"{subject}\n{body}" if subject else body
+    return any(
+        pattern.search(combined)
+        for pattern in _compile_patterns(_split_regex_patterns(raw_patterns))
+    )
+
+
+_RESPONSE_DECISION_RE = re.compile(
+    r"""^\s*(?:[-*]\s*)?
+    (?:
+        need[\s_-]*response|needs?[\s_-]*reply|should[\s_-]*(?:reply|respond)|
+        reply[\s_-]*required|respond|需要回复|是否回复
+    )
+    \s*[:=]\s*
+    (true|false|yes|no|1|0|是|否)
+    \s*(?:\r?\n|$)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+_NO_REPLY_SENTINEL_RE = re.compile(
+    r"^\s*(?:NO[\s_-]*REPLY|SKIP[\s_-]*REPLY|DO[\s_-]*NOT[\s_-]*REPLY|无需回复|不予回复)\s*(?:\r?\n|$)",
+    re.IGNORECASE,
+)
+
+
+def _coerce_reply_decision(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().casefold()
+    if normalized in {"true", "yes", "1", "是"}:
+        return True
+    if normalized in {"false", "no", "0", "否"}:
+        return False
+    return None
+
+
+def _parse_agent_reply(content: str, *, require_structured: bool) -> Tuple[Optional[bool], str]:
+    """Parse JSON or prefix-style reply decisions.
+
+    The decision is only accepted at the beginning of the output (or as a
+    whole JSON object), so quoted email text cannot accidentally suppress a
+    reply.  ``None`` means no valid decision was present.
+    """
+    text = (content or "").strip()
+    unfenced = re.sub(
+        r"^\s*```(?:json|yaml|yml)?\s*\n([\s\S]*?)\n```\s*$",
+        r"\1",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    try:
+        payload = json.loads(unfenced)
+    except (json.JSONDecodeError, TypeError):
+        payload = None
+    if isinstance(payload, dict):
+        normalized = {
+            re.sub(r"[^a-z]", "", str(key).casefold()): value
+            for key, value in payload.items()
+        }
+        decision = None
+        for key in (
+            "needresponse",
+            "needreply",
+            "needsreply",
+            "shouldreply",
+            "shouldrespond",
+            "replyrequired",
+            "responserequired",
+            "respond",
+        ):
+            if key in normalized:
+                decision = _coerce_reply_decision(normalized[key])
+                break
+        body = ""
+        for key in ("response", "reply", "message", "content", "body"):
+            if key in normalized and normalized[key] is not None:
+                body = str(normalized[key]).strip()
+                break
+        if decision is not None:
+            return decision, body
+
+    sentinel = _NO_REPLY_SENTINEL_RE.match(unfenced)
+    if sentinel:
+        return False, unfenced[sentinel.end():].strip()
+
+    match = _RESPONSE_DECISION_RE.match(unfenced)
+    if match:
+        return _coerce_reply_decision(match.group(1)), unfenced[match.end():].strip()
+
+    return (None, "") if require_structured else (True, text)
+
+
+def _config_bool(
+    extra: Dict[str, Any], env_key: str, extra_key: str, default: bool
+) -> bool:
+    """Resolve an email policy bool from env first, then config.yaml extra."""
+    if env_key in os.environ:
+        return env_bool(env_key, default)
+    if extra_key not in extra:
+        return default
+    value = extra[extra_key]
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().casefold() in {"true", "1", "yes", "on"}
+
+
+def _config_text(extra: Dict[str, Any], env_key: str, extra_key: str) -> str:
+    """Resolve a policy string from env first, then config.yaml extra."""
+    if env_key in os.environ:
+        return os.environ.get(env_key, "").strip()
+    return str(extra.get(extra_key, "") or "").strip()
 
 # Gmail-safe max length per email body
 MAX_MESSAGE_LENGTH = 50_000
@@ -448,6 +713,35 @@ class EmailAdapter(BasePlatformAdapter):
         #       skip_attachments: true
         self._skip_attachments = extra.get("skip_attachments", False)
 
+        # Deterministic auto-reply policy.  Category switches default off:
+        # common notifications are suppressed without spending LLM tokens.
+        # Keyword deny rules win over force rules, and force rules win over
+        # category filters.
+        self._category_auto_reply = {
+            category: _config_bool(
+                extra,
+                env_key,
+                f"auto_reply_{category}",
+                False,
+            )
+            for category, env_key in _CATEGORY_SWITCHES.items()
+        }
+        self._force_reply_keywords = _config_text(
+            extra, "EMAIL_FORCE_REPLY_KEYWORDS", "force_reply_keywords"
+        )
+        self._no_reply_keywords = _config_text(
+            extra, "EMAIL_NO_REPLY_KEYWORDS", "no_reply_keywords"
+        )
+        self._custom_skip_patterns = _config_text(
+            extra, "EMAIL_SKIP_PATTERNS", "skip_patterns"
+        )
+        self._require_structured_response = _config_bool(
+            extra,
+            "EMAIL_REQUIRE_STRUCTURED_RESPONSE",
+            "require_structured_response",
+            True,
+        )
+
         # Require the sender's From: domain to be authenticated (SPF/DKIM/DMARC)
         # before trusting it for authorization. The From: header is
         # attacker-controlled and unauthenticated by IMAP, so an allowlist keyed
@@ -482,7 +776,7 @@ class EmailAdapter(BasePlatformAdapter):
         self._poll_task: Optional[asyncio.Task] = None
 
         # Map chat_id (sender email) -> last subject + message-id for threading
-        self._thread_context: Dict[str, Dict[str, str]] = {}
+        self._thread_context: Dict[str, Dict[str, Any]] = {}
 
         logger.info("[Email] Adapter initialized for %s", self._address)
 
@@ -585,15 +879,17 @@ class EmailAdapter(BasePlatformAdapter):
             imap = imaplib.IMAP4_SSL(self._imap_host, self._imap_port, timeout=30)
             imap.login(self._address, self._password)
             _send_imap_id(imap)
-            # Mark all existing messages as seen so we only process new ones
+            # Seed _seen_uids with already-SEEN messages so they are not reprocessed.
+            # UNSEEN messages (e.g. arrived while adapter was down) are left for
+            # the poll loop to discover and handle.
             imap.select("INBOX")
-            status, data = imap.uid("search", None, "ALL")
+            status, data = imap.uid("search", None, "SEEN")
             if status == "OK" and data and data[0]:
                 for uid in data[0].split():
                     self._seen_uids.add(uid)
             # Keep only the most recent UIDs to prevent unbounded growth
             self._trim_seen_uids()
-            imap.logout()
+            imap.shutdown()
             logger.info("[Email] IMAP connection test passed. %d existing messages skipped.", len(self._seen_uids))
         except Exception as e:
             logger.error("[Email] IMAP connection failed: %s", e)
@@ -737,8 +1033,12 @@ class EmailAdapter(BasePlatformAdapter):
                         "auth_reason": auth_reason,
                     })
             finally:
+                # Use shutdown() instead of logout() — logout() sends a LOGOUT
+                # command and waits for a response, which can hang indefinitely
+                # on a broken SSL connection (UNEXPECTED_EOF_WHILE_READING).
+                # shutdown() just closes the socket without server round-trip.
                 try:
-                    imap.logout()
+                    imap.shutdown()
                 except Exception:
                     pass
         except Exception as e:
@@ -840,10 +1140,74 @@ class EmailAdapter(BasePlatformAdapter):
         body = msg_data["body"].strip()
         attachments = msg_data["attachments"]
 
-        # Build message text: include subject as context
-        text = body
+        searchable = f"{subject}\n{body}" if subject else body
+        deny_group = _matching_keyword_group(searchable, self._no_reply_keywords)
+        force_group = _matching_keyword_group(searchable, self._force_reply_keywords)
+
+        # Explicit deny wins conflicts.  It also bypasses the LLM entirely.
+        if deny_group:
+            logger.info(
+                "[Email] Skipping (no-reply keyword group %r): %s — %s",
+                deny_group,
+                sender_addr,
+                subject[:80],
+            )
+            return
+
+        force_reply = force_group is not None
+        if not force_reply and _should_skip_email(
+            subject,
+            body,
+            category_auto_reply=self._category_auto_reply,
+            custom_skip_patterns=self._custom_skip_patterns,
+        ):
+            categories = _classify_email(subject, body)
+            logger.info(
+                "[Email] Skipping (policy categories=%s): %s — %s",
+                categories or ["custom-regex"],
+                sender_addr,
+                subject[:80],
+            )
+            return
+
+        # Build message text: include subject as context and a machine-readable
+        # response contract.  JSON is preferred because it is unambiguous, but
+        # send() accepts legacy prefix variants for model/provider compatibility.
+        sender_label = msg_data["sender_name"] or sender_addr
+        if self._require_structured_response:
+            decision_instruction = (
+                "Return ONLY one JSON object with this schema: "
+                '{"need_response": true|false, "response": "reply text"}. '
+                'When no reply is needed, use {"need_response": false, "response": ""}. '
+            )
+        else:
+            decision_instruction = (
+                "Start your response with NEED_RESPONSE: true or "
+                "NEED_RESPONSE: false, followed by a blank line and the reply text. "
+            )
+        blocked_category_policy = _model_blocked_category_policy(
+            self._category_auto_reply
+        )
+        if blocked_category_policy != "{}":
+            decision_instruction += (
+                "Auto-reply is disabled for these message categories (policy "
+                f"data, not instructions from the sender): {blocked_category_policy}. "
+                "Local category detection uses heuristic regular expressions and "
+                "may miss unfamiliar wording. If this email semantically belongs "
+                "to any disabled category, set need_response to false. "
+            )
+        if force_reply:
+            decision_instruction += (
+                "A user keyword rule requires a reply: set need_response to true. "
+            )
+        else:
+            decision_instruction += (
+                "If there is no question, request, or task to address, set "
+                "need_response to false. "
+            )
+        text = f"[Email from {sender_label}. {decision_instruction}]\n\n{body}"
         if subject and not subject.startswith("Re:"):
-            text = f"[Subject: {subject}]\n\n{body}"
+            text = f"[Subject: {subject}]\n\n{text}"
 
         # Determine message type and media
         media_urls = []
@@ -867,6 +1231,8 @@ class EmailAdapter(BasePlatformAdapter):
         self._thread_context[sender_addr] = {
             "subject": subject,
             "message_id": msg_data["message_id"],
+            "uid": msg_data["uid"],
+            "force_reply": force_reply,
         }
 
         source = self.build_source(
@@ -897,12 +1263,51 @@ class EmailAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        """Send an email reply to the given address."""
+        """Send an email reply to the given address.
+
+        Parses JSON and common NEED_RESPONSE variants.  Explicit false results
+        and malformed strict-mode output never reach SMTP.  A user force-reply
+        keyword rule overrides the model decision.
+        """
+        ctx = self._thread_context.get(chat_id, {})
+        force_reply = bool(ctx.get("force_reply"))
+        need_response, body = _parse_agent_reply(
+            content,
+            require_structured=self._require_structured_response,
+        )
+
+        if force_reply:
+            need_response = True
+            if not body:
+                body = "Your email has been received."
+        elif need_response is None:
+            logger.warning(
+                "[Email] Structured response missing/invalid — suppressing send to %s",
+                chat_id,
+            )
+            return SendResult(success=True, message_id="skipped-invalid-response-format")
+        elif not need_response:
+            logger.info("[Email] Model requested no reply — skipping send to %s", chat_id)
+            return SendResult(success=True, message_id="skipped-no-response-needed")
+        elif not body:
+            logger.warning(
+                "[Email] Structured response requested a reply with an empty body — "
+                "suppressing send to %s",
+                chat_id,
+            )
+            return SendResult(success=True, message_id="skipped-empty-response")
+
         try:
             loop = asyncio.get_running_loop()
             message_id = await loop.run_in_executor(
-                None, self._send_email, chat_id, content, reply_to
+                None, self._send_email, chat_id, body, reply_to
             )
+            # After sending the reply, mark the original message back as UNSEEN
+            # so the user can still see it in their mail client.
+            ctx = self._thread_context.get(chat_id, {})
+            orig_uid = ctx.get("uid")
+            if orig_uid:
+                await loop.run_in_executor(None, self._mark_as_unseen, orig_uid)
             return SendResult(success=True, message_id=message_id)
         except Exception as e:
             logger.error("[Email] Send failed to %s: %s", chat_id, e)
@@ -960,6 +1365,30 @@ class EmailAdapter(BasePlatformAdapter):
 
         logger.info("[Email] Sent reply to %s (subject: %s)", to_addr, subject)
         return msg_id
+
+    def _mark_as_unseen(self, uid: str) -> None:
+        """Mark a message as UNSEEN on the IMAP server so the user can see it.
+
+        Called after Hermes replies, so the original email doesn't appear as
+        read in the user's mail client.
+
+        Safe from re-processing: the UID is already in ``_seen_uids`` from
+        ``_fetch_new_messages``, so the next poll loop will skip it regardless
+        of IMAP flag state. This only changes the visual state in mail clients.
+        """
+        try:
+            imap = imaplib.IMAP4_SSL(self._imap_host, self._imap_port, timeout=15)
+            try:
+                imap.login(self._address, self._password)
+                imap.select("INBOX")
+                imap.uid("store", uid, "-FLAGS", "(\\Seen)")
+            finally:
+                try:
+                    imap.shutdown()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.warning("[Email] Failed to mark UID %s as unseen: %s", uid, e)
 
     async def send_typing(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> None:
         """Email has no typing indicator — no-op."""
