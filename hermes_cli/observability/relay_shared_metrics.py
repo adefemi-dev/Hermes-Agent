@@ -48,7 +48,7 @@ _RUNTIME_LOCK = threading.RLock()
 
 
 def _retry_ordinal(event: dict[str, Any]) -> int | None:
-    value = event.get("retry_count")
+    value = event.get("retry_count", event.get("attempt_index"))
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
@@ -220,6 +220,10 @@ class _Runtime:
         return task.context.copy().run(invoke)
 
     def start_model_call(self, event: dict[str, Any]) -> None:
+        if event.get("request_kind") == "auxiliary":
+            session_id = str(event.get("session_id") or "")
+            if relay_runtime.active_turn(session_id) is None:
+                return
         task_id = str(event.get("task_id") or "")
         session = self._task_session(event, allow_task_id_fallback=True)
         task = session.tasks.get(task_id) if session is not None else None
@@ -686,7 +690,10 @@ def observe_lifecycle(hook_name: str, **kwargs: Any) -> None:
         elif hook_name == "post_api_request":
             runtime.end_model_call(kwargs, "success")
         elif hook_name == "api_request_error":
-            if kwargs.get("retryable") is False:
+            if (
+                kwargs.get("request_kind") == "auxiliary"
+                or kwargs.get("retryable") is False
+            ):
                 runtime.end_model_call(kwargs, "failed")
         elif hook_name == "on_session_end":
             runtime.finish_task(kwargs)

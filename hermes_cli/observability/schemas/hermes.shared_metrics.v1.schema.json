@@ -102,7 +102,10 @@
           ],
           "properties": {
             "call_role": {
-              "const": "primary"
+              "enum": [
+                "auxiliary",
+                "primary"
+              ]
             },
             "locality": {
               "enum": [

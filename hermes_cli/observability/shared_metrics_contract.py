@@ -14,6 +14,7 @@ MODEL_CALL_SCOPE = "hermes.model_call"
 TASK_SCOPE = "hermes.task_run"
 SUBSCRIBER_NAME = "hermes.nemo_relay.shared_metrics"
 PRIMARY_MODEL_CALL_ROLE = "primary"
+AUXILIARY_MODEL_CALL_ROLE = "auxiliary"
 MODEL_CALL_METRIC = "hermes.model_call.count"
 TASK_STARTED_METRIC = "hermes.task_run.started"
 TASK_FINISHED_METRIC = "hermes.task_run.finished"
@@ -122,7 +123,10 @@ MODEL_FAMILIES: frozenset[str] = frozenset({
 
 _COUNTER_DIMENSION_VALUES: dict[str, dict[str, frozenset[str]]] = {
     MODEL_CALL_METRIC: {
-        "call_role": frozenset({PRIMARY_MODEL_CALL_ROLE}),
+        "call_role": frozenset({
+            PRIMARY_MODEL_CALL_ROLE,
+            AUXILIARY_MODEL_CALL_ROLE,
+        }),
         "locality": MODEL_LOCALITIES,
         "model_family": MODEL_FAMILIES,
         "outcome": MODEL_OUTCOMES,
@@ -492,8 +496,13 @@ def _model_locality(kwargs: dict[str, Any], provider_category: str) -> str:
 def model_call_fields(kwargs: dict[str, Any]) -> dict[str, str]:
     """Build the bounded producer fields for one logical model call."""
     provider_category = provider_family(kwargs)
+    call_role = (
+        AUXILIARY_MODEL_CALL_ROLE
+        if kwargs.get("request_kind") == "auxiliary"
+        else PRIMARY_MODEL_CALL_ROLE
+    )
     return {
-        "call_role": PRIMARY_MODEL_CALL_ROLE,
+        "call_role": call_role,
         "locality": _model_locality(kwargs, provider_category),
         "model_family": model_family(kwargs),
         "provider_family": provider_category,

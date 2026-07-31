@@ -21,6 +21,7 @@ import pytest
 from hermes_cli.observability import shared_metrics as shared_metrics_module
 from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_contract import (
+    AUXILIARY_MODEL_CALL_ROLE,
     COUNT_BUCKETS,
     DURATION_BUCKETS,
     EXECUTION_SURFACES,
@@ -38,6 +39,7 @@ from hermes_cli.observability.shared_metrics_contract import (
     execution_surface,
     model_call_outcome,
     model_call_dimensions,
+    model_call_fields,
     model_family,
     model_locality,
     provider_family,
@@ -183,13 +185,24 @@ def test_due_export_runs_once_per_utc_day_and_catches_up_pending_deltas(
 def test_package_schema_matches_the_model_call_contract():
     properties = _package_dimension_schema()["properties"]
 
-    assert properties["call_role"] == {"const": PRIMARY_MODEL_CALL_ROLE}
+    assert set(properties["call_role"]["enum"]) == {
+        AUXILIARY_MODEL_CALL_ROLE,
+        PRIMARY_MODEL_CALL_ROLE,
+    }
     assert set(properties["locality"]["enum"]) == MODEL_LOCALITIES
     assert set(properties["model_family"]["enum"]) == MODEL_FAMILIES
     assert set(properties["outcome"]["enum"]) == MODEL_OUTCOMES
     assert set(properties["provider_family"]["enum"]) == PROVIDER_FAMILIES
 
 
+def test_auxiliary_model_calls_use_the_bounded_auxiliary_role():
+    fields = model_call_fields({
+        "request_kind": "auxiliary",
+        "provider": "anthropic",
+        "model": "claude-sonnet",
+    })
+
+    assert fields["call_role"] == AUXILIARY_MODEL_CALL_ROLE
 
 
 
