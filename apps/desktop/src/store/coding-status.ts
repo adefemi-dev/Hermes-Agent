@@ -1,10 +1,11 @@
 import { atom, computed, type ReadableAtom } from 'nanostores'
 
 import type { HermesGitWorktree, HermesRepoStatus } from '@/global'
+import { desktopFsCacheKey } from '@/lib/desktop-fs'
 import { desktopGit } from '@/lib/desktop-git'
 
 import { $worktreeRefreshToken } from './projects'
-import { $busy, $currentCwd, $selectedStoredSessionId } from './session'
+import { $busy, $connection, $currentCwd, $selectedStoredSessionId } from './session'
 import { $workspaceChangeTick } from './workspace-events'
 
 // Live working-tree status for every git surface on screen — the data backbone
@@ -38,6 +39,48 @@ export const $repoStatus: ReadableAtom<HermesRepoStatus | null> = computed(
   (byCwd, cwd) => byCwd[normalizeCwd(cwd) ?? ''] ?? null
 )
 
+interface RepoStatusContext {
+  backendKey: string
+  cwd: string
+  storedSessionId: null | string
+}
+
+let activeRepoStatusContext: null | RepoStatusContext = null
+let repoStatusContextEpoch = 0
+
+function normalizeCwd(cwd?: null | string): null | string {
+  const trimmed = cwd?.trim()
+
+  if (!trimmed) {
+    return null
+  }
+
+  return trimmed.replace(/[/\\]+$/, '') || trimmed
+}
+
+function getRepoStatusContext(cwd?: null | string): null | RepoStatusContext {
+  const target = normalizeCwd(cwd)
+
+  if (!target) {
+    return null
+  }
+
+  return {
+    backendKey: desktopFsCacheKey(),
+    cwd: target,
+    storedSessionId: $selectedStoredSessionId.get()
+  }
+}
+
+function contextsMatch(left: null | RepoStatusContext, right: null | RepoStatusContext): boolean {
+  return (
+    left?.backendKey === right?.backendKey &&
+    left?.cwd === right?.cwd &&
+    left?.storedSessionId === right?.storedSessionId
+  )
+}
+
+export const $repoStatus = atom<HermesRepoStatus | null>(null)
 export const $repoStatusLoading = atom(false)
 
 // The repo's real worktrees (for the coding rail's "jump to a worktree" menu).
@@ -98,9 +141,9 @@ export type RepoChangeKind = 'added' | 'conflicted' | 'modified'
 // appear — the file is gone from disk, so there's no tree row to tint.
 export const $repoChangeByPath = computed([$repoStatus, $currentCwd], (status, cwd) => {
   const map = new Map<string, RepoChangeKind>()
-  const root = (cwd || '').replace(/[/\\]+$/, '')
+  const root = normalizeCwd(cwd)
 
-  if (!status || !root) {
+  if (!status || !root || activeRepoStatusContext?.cwd !== root) {
     return map
   }
 
@@ -112,16 +155,13 @@ export const $repoChangeByPath = computed([$repoStatus, $currentCwd], (status, c
   return map
 })
 
-// Cwds whose rails are on screen right now (refcounted — two tiles in one
-// worktree register it twice). Every refresh edge re-probes each registered
-// cwd plus the primary workspace, so a tile's rail moves when ITS agent
-// touches the tree — not only when main's does.
-const registeredCwds = new Map<string, number>()
+async function loadWorktrees(request: RepoStatusRefreshRequest): Promise<void> {
+  const list = desktopGit()?.worktreeList
 
-/** Keep `cwd` in the refresh set while its rail is mounted. Returns a release
- *  (undefined for a blank cwd), kicking off an immediate probe on register. */
-export function registerRepoStatusCwd(cwd?: null | string): (() => void) | undefined {
-  const key = normalizeCwd(cwd)
+  if (!list) {
+    if (isCurrentRepoStatusRequest(request)) {
+      $repoWorktrees.set([])
+    }
 
   if (!key) {
     return undefined
@@ -157,92 +197,80 @@ function setRepoStatusEntry(target: string, status: HermesRepoStatus | null): vo
     return
   }
 
-  $repoStatusByCwd.set({ ...byCwd, [target]: status })
-}
+  try {
+    const worktrees = await list(request.context.cwd)
 
-function setRepoWorktreesEntry(target: string, worktrees: HermesGitWorktree[]): void {
-  const byCwd = $repoWorktreesByCwd.get()
-
-  if (target in byCwd && byCwd[target] === worktrees) {
-    return
+    if (isCurrentRepoStatusRequest(request)) {
+      $repoWorktrees.set(worktrees)
+    }
+  } catch {
+    if (isCurrentRepoStatusRequest(request)) {
+      $repoWorktrees.set([])
+    }
   }
 
   $repoWorktreesByCwd.set({ ...byCwd, [target]: worktrees })
 }
 
 interface RepoStatusRefreshRequest {
+  context: RepoStatusContext
+  epoch: number
   probe: (cwd: string) => Promise<HermesRepoStatus | null>
   seq: number
-  target: string
 }
 
 // Coalesce overlapping probes: many triggers can fire around a turn boundary
-// (busy flip + worktree token + focus), and several worktrees can need a
-// re-probe at once. Keep ONE probe in flight and at most one trailing request
-// per cwd so a slow `git status` cannot multiply into an unbounded subprocess
-// pile-up.
-const seqByCwd = new Map<string, number>()
-const pendingByCwd = new Map<string, RepoStatusRefreshRequest>()
+// (busy flip + worktree token + focus), but only the latest active context
+// matters. Keep one probe in flight and retain at most one trailing request so
+// a slow Git status cannot multiply into an unbounded subprocess pile-up.
+let pendingRepoStatusRefresh: RepoStatusRefreshRequest | null = null
 let repoStatusRefreshInFlight: Promise<void> | null = null
-let repoStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null
-const scheduledCwds = new Set<string>()
-let scheduledAllTargets = false
+let repoStatusRefreshSeq = 0
+let repoStatusRefreshTimer: ReturnType<typeof setTimeout> | undefined
 
-// A result only lands while it is still the newest request for ITS cwd. The
-// debounce below deliberately delays the next probe; without this live check,
-// an old probe can land during that gap and briefly make a session look like
-// it is on a stale branch.
-const isCurrentSeq = (target: string, seq: number): boolean => seqByCwd.get(target) === seq
-
-async function loadWorktrees(target: string, seq: number): Promise<void> {
-  const list = desktopGit()?.worktreeList
-
-  if (!list) {
-    setRepoWorktreesEntry(target, EMPTY_WORKTREES)
-
-    return
-  }
-
-  try {
-    const worktrees = await list(target)
-
-    if (isCurrentSeq(target, seq)) {
-      setRepoWorktreesEntry(target, worktrees)
-    }
-  } catch {
-    if (isCurrentSeq(target, seq)) {
-      setRepoWorktreesEntry(target, EMPTY_WORKTREES)
-    }
-  }
+function isActiveRepoStatusContext(context: RepoStatusContext, epoch: number): boolean {
+  return epoch === repoStatusContextEpoch && contextsMatch(activeRepoStatusContext, context)
 }
 
-/**
- * Re-probe the working tree for one cwd. Best-effort: a non-repo, a remote
- * backend, or a missing probe clears that cwd's entry so its rail hides
- * rather than showing stale data.
- */
-async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshRequest): Promise<void> {
+function isCurrentRepoStatusRequest(request: RepoStatusRefreshRequest): boolean {
+  return request.seq === repoStatusRefreshSeq && isActiveRepoStatusContext(request.context, request.epoch)
+}
+
+function activateRepoStatusContext(context: null | RepoStatusContext): number {
+  if (contextsMatch(activeRepoStatusContext, context)) {
+    return repoStatusContextEpoch
+  }
+
+  activeRepoStatusContext = context
+  repoStatusContextEpoch += 1
+  pendingRepoStatusRefresh = null
+  $repoStatus.set(null)
+  $repoWorktrees.set([])
+
+  return repoStatusContextEpoch
+}
+
+async function runRepoStatusRefresh(request: RepoStatusRefreshRequest): Promise<void> {
   try {
-    const status = await probe(target)
+    const status = await request.probe(request.context.cwd)
 
-    // Drop the result if a newer refresh for this cwd started while we were
-    // probing — the newer probe owns the entry.
-    if (!isCurrentSeq(target, seq)) {
-      return
-    }
+    // A stale response may finish after the session, cwd, or filesystem backend
+    // changed. Only the latest request for the currently active context owns
+    // the shared coding rail atoms.
+    if (isCurrentRepoStatusRequest(request)) {
+      $repoStatus.set(status)
 
-    setRepoStatusEntry(target, status)
-
-    // Worktrees only matter inside a repo; clear them otherwise.
-    if (status) {
-      void loadWorktrees(target, seq)
-    } else {
-      setRepoWorktreesEntry(target, EMPTY_WORKTREES)
+      // Worktrees only matter inside a repo; clear them otherwise.
+      if (status) {
+        void loadWorktrees(request)
+      } else {
+        $repoWorktrees.set([])
+      }
     }
   } catch {
-    if (isCurrentSeq(target, seq)) {
-      setRepoStatusEntry(target, null)
-      setRepoWorktreesEntry(target, EMPTY_WORKTREES)
+    if (isCurrentRepoStatusRequest(request)) {
+      $repoStatus.set(null)
+      $repoWorktrees.set([])
     }
   }
 }
@@ -262,33 +290,26 @@ async function drainRepoStatusRefreshes(): Promise<void> {
   $repoStatusLoading.set(false)
 }
 
-export function refreshRepoStatus(cwd?: null | string): Promise<void> {
-  const target = normalizeCwd(cwd ?? $currentCwd.get())
+function enqueueRepoStatusRefresh(context: RepoStatusContext, epoch: number): Promise<void> {
+  if (!isActiveRepoStatusContext(context, epoch)) {
+    return Promise.resolve()
+  }
+
   const probe = desktopGit()?.repoStatus
 
   if (!probe) {
-    // Remote backend / no bridge: there is no local git truth at all — wipe
-    // every entry so no rail shows stale local status, and invalidate any
-    // in-flight probe results.
-    pendingByCwd.clear()
-    seqByCwd.clear()
-    $repoStatusByCwd.set({})
-    $repoWorktreesByCwd.set({})
-    $repoStatusLoading.set(false)
+    pendingRepoStatusRefresh = null
+    $repoStatus.set(null)
+    $repoWorktrees.set([])
+
+    if (!repoStatusRefreshInFlight) {
+      $repoStatusLoading.set(false)
+    }
 
     return repoStatusRefreshInFlight || Promise.resolve()
   }
 
-  if (!target) {
-    // No cwd (a detached fresh chat). The primary computed already reads null
-    // for a blank cwd, and other worktrees' entries stay valid.
-    return repoStatusRefreshInFlight || Promise.resolve()
-  }
-
-  const seq = (seqByCwd.get(target) ?? 0) + 1
-
-  seqByCwd.set(target, seq)
-  pendingByCwd.set(target, { probe, seq, target })
+  pendingRepoStatusRefresh = { context, epoch, probe, seq }
   $repoStatusLoading.set(true)
 
   if (!repoStatusRefreshInFlight) {
@@ -298,70 +319,52 @@ export function refreshRepoStatus(cwd?: null | string): Promise<void> {
   return repoStatusRefreshInFlight
 }
 
-/** Registered (on-screen) worktrees + the primary workspace. */
-function refreshTargets(): Set<string> {
-  const targets = new Set(registeredCwds.keys())
-  const primary = normalizeCwd($currentCwd.get())
+/**
+ * Re-probe the working tree for `cwd` (defaults to the active session's cwd).
+ * Best-effort: a non-repo, a remote backend, or a missing probe clears the
+ * status so the rail hides rather than showing stale data.
+ */
+export function refreshRepoStatus(cwd?: null | string): Promise<void> {
+  const context = getRepoStatusContext(cwd ?? $currentCwd.get())
+  const epoch = activateRepoStatusContext(context)
 
-  if (primary) {
-    targets.add(primary)
+  if (!context) {
+    pendingRepoStatusRefresh = null
+    $repoStatus.set(null)
+    $repoWorktrees.set([])
+
+    if (!repoStatusRefreshInFlight) {
+      $repoStatusLoading.set(false)
+    }
+
+    return repoStatusRefreshInFlight || Promise.resolve()
   }
 
-  return targets
+  return enqueueRepoStatusRefresh(context, epoch)
 }
 
-/** Re-probe every on-screen worktree (and the primary). Awaits the drain. */
-export async function refreshAllRepoStatuses(): Promise<void> {
-  const targets = refreshTargets()
+function scheduleRepoStatusRefresh(cwd?: null | string): void {
+  const context = getRepoStatusContext(cwd ?? $currentCwd.get())
 
-  if (targets.size === 0) {
+  // Context moves are a foreground ownership change, not a cosmetic refresh:
+  // clear synchronously so the Composer never paints the old backend/session's
+  // status during the debounce before Git can re-probe.
+  const epoch = activateRepoStatusContext(context)
+
+  clearTimeout(repoStatusRefreshTimer)
+
+  if (!context) {
+    repoStatusRefreshTimer = undefined
+
     return
   }
 
-  // Queue every target, then await the single in-flight drain once.
-  let last: Promise<void> = Promise.resolve()
-
-  for (const target of targets) {
-    last = refreshRepoStatus(target)
-  }
-
-  await last
-}
-
-// `cwd` scopes the refresh to one worktree; omit it to re-probe every
-// on-screen worktree (turn settle, window focus — the tree may have changed
-// under any of them).
-function scheduleRepoStatusRefresh(cwd?: null | string): void {
-  if (cwd === undefined) {
-    scheduledAllTargets = true
-  } else {
-    const key = normalizeCwd(cwd)
-
-    if (key) {
-      scheduledCwds.add(key)
-    }
-  }
-
-  if (repoStatusRefreshTimer) {
-    clearTimeout(repoStatusRefreshTimer)
-  }
-
   repoStatusRefreshTimer = setTimeout(() => {
-    repoStatusRefreshTimer = null
-    const targets = new Set(scheduledCwds)
+    repoStatusRefreshTimer = undefined
 
-    if (scheduledAllTargets) {
-      for (const target of refreshTargets()) {
-        targets.add(target)
-      }
-    }
-
-    scheduledCwds.clear()
-    scheduledAllTargets = false
-
-    for (const target of targets) {
-      void refreshRepoStatus(target)
-    }
+    // The timer represents the context that scheduled it. Do not turn an old
+    // cwd back into a current request after a newer context already took over.
+    void enqueueRepoStatusRefresh(context, epoch)
   }, REPO_STATUS_REFRESH_DEBOUNCE_MS)
 }
 
@@ -369,11 +372,12 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
 // Wired once at module load (mirrors projects.ts's module-scope subscriptions).
 // Each is a structural edge where a working tree may have changed under us.
 
-// The active session's cwd changed (session switch / new chat) → the primary
-// computed re-keys instantly (a keyboard action in the switch-to-probe gap can
-// only ever see the NEW repo's last-known facts, never the previous
-// worktree's), then the debounced probe refreshes that repo's truth.
+// The active session's cwd changed (session switch / new chat) → re-probe.
 $currentCwd.subscribe(cwd => scheduleRepoStatusRefresh(cwd))
+
+// The same path can be served by another profile/backend. Match the filesystem
+// cache identity so a remote profile's status cannot leak through the shared rail.
+$connection.subscribe(() => scheduleRepoStatusRefresh())
 
 // Switching sessions can land on the same cwd but a different checked-out
 // branch (the agent ran `git checkout` in another session's terminal). The cwd
