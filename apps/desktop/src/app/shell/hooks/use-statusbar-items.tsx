@@ -26,10 +26,8 @@ import {
   $currentCwd,
   $currentUsage,
   $selectedStoredSessionId,
-  $sessions,
   $sessionStartedAt,
   $turnStartedAt,
-  sessionMatchesStoredId,
   setCurrentUsage
 } from '@/store/session'
 import { $focusedRuntimeId, $focusedSessionState, $focusedStoredSessionId } from '@/store/session-states'
@@ -134,10 +132,13 @@ export function useStatusbarItems({
   const focusedRuntimeId = useStore($focusedRuntimeId)
   // `$focusedSessionState` is a projection of `$sessionStates`, which is
   // republished on EVERY message delta — tens of times a second during a turn.
-  // Only three fields are read off it here, so subscribing to the whole object
+  // Only four fields are read off it here, so subscribing to the whole object
   // re-ran this hook (and re-created all ~9 statusbar items) per token. Select
   // each field individually so an unchanged readout bails out instead.
   const focusedBusy = useStoreSelector($focusedSessionState, state => Boolean(state?.busy))
+
+  const focusedRuntimeStartedAt = useStoreSelector($focusedSessionState, state => state?.runtimeStartedAt ?? null)
+
   const focusedTurnStartedAt = useStoreSelector($focusedSessionState, state => state?.turnStartedAt ?? null)
   // `usage` is an object, so it can't be compared as a scalar. It IS however
   // replaced wholesale rather than mutated, and only changes when the backend
@@ -156,21 +157,7 @@ export function useStatusbarItems({
 
   const turnStartedAt = primaryFocused ? primaryTurnStartedAt : focusedTurnStartedAt
 
-  // A tile's session-start comes from its stored row (the cache only knows
-  // runtime state); seconds → ms. Only this ONE scalar is read off
-  // `$sessions`, so select it — a whole-list `useStore` re-ran the hook on
-  // every session-list write (title updates, poll refreshes, archives).
-  const focusedRowStartedAt = useStoreSelector($sessions, sessions =>
-    focusedStoredSessionId
-      ? (sessions.find(s => sessionMatchesStoredId(s, focusedStoredSessionId))?.started_at ?? null)
-      : null
-  )
-
-  const sessionStartedAt = primaryFocused
-    ? primarySessionStartedAt
-    : focusedRowStartedAt
-      ? focusedRowStartedAt * 1000
-      : null
+  const sessionStartedAt = primaryFocused ? primarySessionStartedAt : focusedRuntimeStartedAt
 
   const contextUsage = useMemo(() => usageContextLabel(currentUsage), [currentUsage])
   const contextBar = useMemo(() => contextBarLabel(currentUsage), [currentUsage])
