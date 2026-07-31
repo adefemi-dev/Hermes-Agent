@@ -1,7 +1,6 @@
 import { useStore } from '@nanostores/react'
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo } from 'react'
 
-import { WorktreeDialog } from '@/app/chat/sidebar/projects/worktree-dialog'
 import { StatusRow } from '@/components/chat/status-row'
 import {
   type ActionItemSpec,
@@ -15,14 +14,13 @@ import { Codicon } from '@/components/ui/codicon'
 import { DiffCount } from '@/components/ui/diff-count'
 import type { HermesGitBranch } from '@/global'
 import { useI18n } from '@/i18n'
-import { registerRepoStatusCwd, repoStatusForCwd, repoWorktreesForCwd } from '@/store/coding-status'
+import { repoStatusForCwd, repoWorktreesForCwd } from '@/store/coding-status'
 import { notifyError } from '@/store/notifications'
-import { $newWorktreeRequest } from '@/store/projects'
 
 // Tiny uppercase section header, matching the composer "+" menu's labels.
 const MENU_SECTION = 'text-[0.625rem] font-semibold uppercase tracking-wider text-(--ui-text-tertiary)'
 
-interface CodingStatusRowProps {
+export interface CodingStatusRowProps {
   /** Branch the current draft off into a fresh worktree + session, based on
    *  `base` (a branch name; omitted = current HEAD). The composer owns the
    *  draft, so it supplies the orchestration; the row just collects the new
@@ -35,6 +33,8 @@ interface CodingStatusRowProps {
   onListBranches?: () => Promise<HermesGitBranch[]>
   /** Open the review pane (changed files + diffs). */
   onOpen?: () => void
+  /** Open the shared worktree dialog with an optional pre-selected base. */
+  onStartBranch: (base?: string) => void
   /** Jump into an existing worktree (open a fresh session anchored there). */
   onOpenWorktree?: (path: string) => void
   /** Switch the current repo checkout to another branch. */
@@ -56,6 +56,7 @@ export const CodingStatusRow = memo(function CodingStatusRow({
   onListBranches,
   onOpen,
   onOpenWorktree,
+  onStartBranch,
   onSwitchBranch,
   repoPath
 }: CodingStatusRowProps) {
@@ -71,16 +72,6 @@ export const CodingStatusRow = memo(function CodingStatusRow({
   const status = useStore(repoStatusForCwd(resolvedRepoPath))
   const worktrees = useStore(repoWorktreesForCwd(resolvedRepoPath))
 
-  // While mounted, keep this worktree in the coding-status refresh set so the
-  // turn-settle / tool-complete / focus edges re-probe it too (tiles otherwise
-  // only refreshed when the MAIN cwd probe happened to cover them).
-  useEffect(() => registerRepoStatusCwd(resolvedRepoPath), [resolvedRepoPath])
-
-  // Shared worktree dialog — replaces the old inline dialog. Opened by the
-  // dropdown menu's "branch off" items and the global ⌘⇧B hotkey.
-  const [worktreeOpen, setWorktreeOpen] = useState(false)
-  const [worktreeBase, setWorktreeBase] = useState<string | undefined>(undefined)
-
   const switchToBranch = async (branch: string) => {
     if (!onSwitchBranch) {
       return
@@ -91,35 +82,6 @@ export const CodingStatusRow = memo(function CodingStatusRow({
     } catch (err) {
       notifyError(err, s.switchFailed(branch))
     }
-  }
-
-  // Global ⌘⇧B (workspace.newWorktree): open the shared worktree dialog. The
-  // coding row only renders inside a repo, so the hotkey naturally no-ops
-  // elsewhere. Guarded by a token ref so it fires on the keypress, not on
-  // mount or unrelated re-renders.
-  const worktreeReq = useStore($newWorktreeRequest)
-  const lastWorktreeReqRef = useRef(worktreeReq)
-
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
-  useEffect(() => {
-    if (worktreeReq === lastWorktreeReqRef.current) {
-      return
-    }
-
-    lastWorktreeReqRef.current = worktreeReq
-
-    if (!resolvedRepoPath || !onOpenWorktree) {
-      return
-    }
-
-    setWorktreeBase(undefined)
-    setWorktreeOpen(true)
-  }, [onOpenWorktree, resolvedRepoPath, worktreeReq])
-
-  // Open the worktree dialog from the dropdown menu with a pre-selected base.
-  const startBranch = (base: string | undefined) => {
-    setWorktreeBase(base)
-    setTimeout(() => setWorktreeOpen(true), 0)
   }
 
   if (!status) {
@@ -169,7 +131,7 @@ export const CodingStatusRow = memo(function CodingStatusRow({
     const branchItems: ActionItemSpec[] = branchTargets.map(target => ({
       key: target.base ?? '__head__',
       label: <span className="truncate">{target.label}</span>,
-      onSelect: () => startBranch(target.base)
+      onSelect: () => onStartBranch(target.base)
     }))
 
     const worktreeItems: ActionItemSpec[] = otherWorktrees.map(worktree => ({
@@ -196,115 +158,103 @@ export const CodingStatusRow = memo(function CodingStatusRow({
         {renderActionItem(kit, {
           key: '__start__',
           label: <span className="truncate">{p.startWork}</span>,
-          onSelect: () => startBranch(undefined)
+          onSelect: () => onStartBranch()
         })}
         {onConvertBranch &&
           renderActionItem(kit, {
             key: '__convert__',
             label: <span className="truncate">{p.convertBranch}</span>,
-            onSelect: () => startBranch(undefined)
+            onSelect: () => onStartBranch()
           })}
       </>
     )
   }
 
   return (
-    <>
-      <ActionsContextMenu contentClassName="w-60" disabled={!onBranchOff} items={renderBranchItems}>
-        <StatusRow
-          // The base "where am I working" strip is part of the composer surface
-          // itself, so it inherits the composer's width and clipped top radius.
-          className="coding-status-bar min-h-7 rounded-t-[inherit] rounded-b-none border-b border-(--ui-stroke-tertiary) px-3.5 py-1.5 hover:bg-transparent"
-          // Static branch glyph — never the loading spinner. This row only renders
-          // once `status` exists, so a spinner here only ever fired on *refreshes*
-          // of an already-loaded repo (window focus, turn settle), reading as an
-          // annoying icon "blip" with no first-load value. Refreshes are silent.
-          leading={<Codicon className="text-(--ui-green)" name="git-branch" size="0.8rem" />}
-          onActivate={onOpen}
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-1">
-            <span
-              className="min-w-0 truncate text-xs font-normal text-muted-foreground/92 transition-colors group-hover/status-row:text-foreground/90"
-              title={branchLabel}
-            >
-              {branchLabel}
-            </span>
+    <ActionsContextMenu contentClassName="w-60" disabled={!onBranchOff} items={renderBranchItems}>
+      <StatusRow
+        // The base "where am I working" strip is part of the composer surface
+        // itself, so it inherits the composer's width and clipped top radius.
+        className="coding-status-bar min-h-7 rounded-t-[inherit] rounded-b-none border-b border-(--ui-stroke-tertiary) px-3.5 py-1.5 hover:bg-transparent"
+        // Static branch glyph — never the loading spinner. This row only renders
+        // once `status` exists, so a spinner here only ever fired on *refreshes*
+        // of an already-loaded repo (window focus, turn settle), reading as an
+        // annoying icon "blip" with no first-load value. Refreshes are silent.
+        leading={<Codicon className="text-(--ui-green)" name="git-branch" size="0.8rem" />}
+        onActivate={onOpen}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1">
+          <span
+            className="min-w-0 truncate text-xs font-normal text-muted-foreground/92 transition-colors group-hover/status-row:text-foreground/90"
+            title={branchLabel}
+          >
+            {branchLabel}
+          </span>
 
-            {/* Branch actions kebab — same pattern as the session/worktree rows.
+          {/* Branch actions kebab — same pattern as the session/worktree rows.
                 ALWAYS laid out; only its opacity flips on hover/focus/open, so
                 revealing it never reflows the row (no layout shift). pointer-events
                 follow opacity so the invisible trigger isn't clickable at rest. */}
-            {onBranchOff && (
-              <ActionsMenu
-                align="end"
-                contentClassName="w-60"
-                // The row sits at the bottom of the screen (above the composer),
-                // so the menu opens upward.
-                items={renderBranchItems}
-                side="top"
-              >
-                <Button
-                  aria-label={s.newBranch}
-                  className="pointer-events-none size-4 shrink-0 text-muted-foreground/60 opacity-0 transition hover:text-foreground group-hover/status-row:pointer-events-auto group-hover/status-row:opacity-100 group-focus-within/status-row:pointer-events-auto group-focus-within/status-row:opacity-100 data-[state=open]:pointer-events-auto data-[state=open]:opacity-100"
-                  onClick={event => event.stopPropagation()}
-                  onKeyDown={event => {
-                    // The row's onActivate also fires on Enter/Space; keep it from
-                    // opening the review pane when the kebab is the focus target.
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.stopPropagation()
-                    }
-                  }}
-                  size="icon-xs"
-                  variant="ghost"
-                >
-                  <Codicon name="kebab-vertical" size="0.8rem" />
-                </Button>
-              </ActionsMenu>
-            )}
-          </div>
-
-          {(status.ahead > 0 || status.behind > 0) && (
-            <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[0.68rem] leading-4 text-muted-foreground/75 tabular-nums">
-              {status.ahead > 0 && (
-                <span className="flex items-center gap-0.5" title={s.ahead(status.ahead)}>
-                  <span aria-hidden>↑</span>
-                  {status.ahead}
-                </span>
-              )}
-              {status.behind > 0 && (
-                <span className="flex items-center gap-0.5" title={s.behind(status.behind)}>
-                  <span aria-hidden>↓</span>
-                  {status.behind}
-                </span>
-              )}
-            </span>
-          )}
-
-          {hasLineDelta ? (
-            <DiffCount
-              added={status.added}
-              className={`text-[0.72rem] leading-4 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
-              removed={status.removed}
-            />
-          ) : untrackedOnly ? (
-            <span
-              className={`shrink-0 text-[0.72rem] leading-4 text-amber-500/90 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
+          {onBranchOff && (
+            <ActionsMenu
+              align="end"
+              contentClassName="w-60"
+              // The row sits at the bottom of the screen (above the composer),
+              // so the menu opens upward.
+              items={renderBranchItems}
+              side="top"
             >
-              {s.changed(status.untracked)}
-            </span>
-          ) : null}
-        </StatusRow>
-      </ActionsContextMenu>
+              <Button
+                aria-label={s.newBranch}
+                className="pointer-events-none size-4 shrink-0 text-muted-foreground/60 opacity-0 transition hover:text-foreground group-hover/status-row:pointer-events-auto group-hover/status-row:opacity-100 group-focus-within/status-row:pointer-events-auto group-focus-within/status-row:opacity-100 data-[state=open]:pointer-events-auto data-[state=open]:opacity-100"
+                onClick={event => event.stopPropagation()}
+                onKeyDown={event => {
+                  // The row's onActivate also fires on Enter/Space; keep it from
+                  // opening the review pane when the kebab is the focus target.
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.stopPropagation()
+                  }
+                }}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name="kebab-vertical" size="0.8rem" />
+              </Button>
+            </ActionsMenu>
+          )}
+        </div>
 
-      {resolvedRepoPath && onOpenWorktree && (
-        <WorktreeDialog
-          initialBase={worktreeBase}
-          onOpenChange={setWorktreeOpen}
-          onStarted={onOpenWorktree}
-          open={worktreeOpen}
-          repoPath={resolvedRepoPath}
-        />
-      )}
-    </>
+        {(status.ahead > 0 || status.behind > 0) && (
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[0.68rem] leading-4 text-muted-foreground/75 tabular-nums">
+            {status.ahead > 0 && (
+              <span className="flex items-center gap-0.5" title={s.ahead(status.ahead)}>
+                <span aria-hidden>↑</span>
+                {status.ahead}
+              </span>
+            )}
+            {status.behind > 0 && (
+              <span className="flex items-center gap-0.5" title={s.behind(status.behind)}>
+                <span aria-hidden>↓</span>
+                {status.behind}
+              </span>
+            )}
+          </span>
+        )}
+
+        {hasLineDelta ? (
+          <DiffCount
+            added={status.added}
+            className={`text-[0.72rem] leading-4 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
+            removed={status.removed}
+          />
+        ) : untrackedOnly ? (
+          <span
+            className={`shrink-0 text-[0.72rem] leading-4 text-amber-500/90 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
+          >
+            {s.changed(status.untracked)}
+          </span>
+        ) : null}
+      </StatusRow>
+    </ActionsContextMenu>
   )
 })
