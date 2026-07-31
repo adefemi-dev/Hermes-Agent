@@ -14,6 +14,7 @@ export const SKILLS_ROUTE = '/skills'
 export const MESSAGING_ROUTE = '/messaging'
 export const WEBHOOKS_ROUTE = '/webhooks'
 export const ARTIFACTS_ROUTE = '/artifacts'
+export const GROUPS_ROUTE = '/groups'
 export const CRON_ROUTE = '/cron'
 export const PROFILES_ROUTE = '/profiles'
 export const AGENTS_ROUTE = '/agents'
@@ -25,6 +26,7 @@ export type AppView =
   | 'chat'
   | 'command-center'
   | 'cron'
+  | 'groups'
   // A contributed (plugin) full page at its own route — NOT chat. Without this
   // distinction contributed paths fell through appViewForPath's 'chat' default,
   // so the sidebar kept a session highlighted and the titlebar kept the
@@ -42,6 +44,7 @@ export type AppRouteId =
   | 'artifacts'
   | 'command-center'
   | 'cron'
+  | 'groups'
   | 'messaging'
   | 'new'
   | 'profiles'
@@ -64,6 +67,7 @@ export const APP_ROUTES = [
   { id: 'messaging', path: MESSAGING_ROUTE, view: 'messaging' },
   { id: 'webhooks', path: WEBHOOKS_ROUTE, view: 'webhooks' },
   { id: 'artifacts', path: ARTIFACTS_ROUTE, view: 'artifacts' },
+  { id: 'groups', path: GROUPS_ROUTE, view: 'groups' },
   { id: 'cron', path: CRON_ROUTE, view: 'cron' },
   { id: 'profiles', path: PROFILES_ROUTE, view: 'profiles' },
   { id: 'agents', path: AGENTS_ROUTE, view: 'agents' },
@@ -185,8 +189,26 @@ export function sessionRoute(sessionId: string): string {
   return `${SESSION_ROUTE_PREFIX}${encodeURIComponent(sessionId)}`
 }
 
+export function groupRoomId(pathname: string): string | null {
+  if (!pathname.startsWith(`${GROUPS_ROUTE}/`)) {
+    return null
+  }
+
+  const id = pathname.slice(GROUPS_ROUTE.length + 1)
+
+  return id && !id.includes('/') ? decodeURIComponent(id) : null
+}
+
+export function groupRoomRoute(roomId: string): string {
+  return `${GROUPS_ROUTE}/${encodeURIComponent(roomId)}`
+}
+
 export function appViewForPath(pathname: string): AppView {
   const path = routePathname(pathname)
+
+  if (path === GROUPS_ROUTE || groupRoomId(path)) {
+    return 'groups'
+  }
 
   if (isNewChatRoute(path) || routeSessionId(path)) {
     return 'chat'
