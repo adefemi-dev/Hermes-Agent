@@ -49,9 +49,9 @@ class _FakeStreamer:
         yield from self.chunks
 
 
-def _patch_provider(monkeypatch, streamer, cap=4000):
+def _patch_provider(monkeypatch, streamer, cap=4000, config=None):
     monkeypatch.setattr("tools.tts_streaming.resolve_streaming_provider", lambda cfg: streamer)
-    monkeypatch.setattr("tools.tts_tool._load_tts_config", lambda: {})
+    monkeypatch.setattr("tools.tts_tool._load_tts_config", lambda: config or {})
     monkeypatch.setattr("tools.tts_tool._get_provider", lambda cfg: "fake")
     monkeypatch.setattr("tools.tts_tool._resolve_max_text_length", lambda provider, cfg: cap)
 
@@ -74,6 +74,42 @@ def test_streams_pcm_frames_then_end(stream_client, monkeypatch):
         assert conn.receive_json() == {"type": "end"}
 
     assert streamer.requests == ["Hello there."]
+
+
+def test_pronunciation_precedes_chunking_and_protected_text_stays_silent(
+    stream_client,
+    monkeypatch,
+):
+    streamer = _FakeStreamer([b"\x00\x00"])
+    protected = (
+        "```text\n"
+        "⚠️ File-mutation verifier: literal documentation sample. private. code\n"
+        "```"
+    )
+    _patch_provider(
+        monkeypatch,
+        streamer,
+        config={
+            "pronunciation": {
+                "substitutions": {
+                    "Dr. Smith": "Doctor Smith",
+                    protected: "LEAK",
+                },
+            },
+        },
+    )
+
+    with stream_client.websocket_connect(_url()) as conn:
+        assert conn.receive_json()["type"] == "start"
+        conn.send_text(json.dumps({"text": protected + "Please call Dr. "}))
+        # The punctuation after "Dr." must not trigger the 0.5s idle flush
+        # while a configured source phrase is still incomplete.
+        time.sleep(0.7)
+        conn.send_text(json.dumps({"text": "Smith tomorrow.", "done": True}))
+        assert conn.receive_bytes() == b"\x00\x00"
+        assert conn.receive_json() == {"type": "end"}
+
+    assert streamer.requests == ["Please call Doctor Smith tomorrow."]
 
 
 

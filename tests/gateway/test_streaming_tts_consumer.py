@@ -35,8 +35,10 @@ class FakeStreamer:
         self.channels = channels
         self.sample_width = sample_width
         self._clause_count = 0
+        self.spoken_texts: list[str] = []
 
     def stream(self, text: str):
+        self.spoken_texts.append(text)
         self._clause_count += 1
         if self.fail_on_clause and self._clause_count >= self.fail_on_clause:
             raise RuntimeError(f"fake streamer failure on clause {self._clause_count}")
@@ -172,6 +174,7 @@ def _make_consumer(adapter, chat_id, loop, streamer):
     consumer._adapter = adapter
     consumer._chat_id = chat_id
     consumer._tts_config = {}
+    consumer._pronunciation_substitutions = {}
     consumer._loop = loop
     consumer._metadata = None
     consumer._audio_format = AudioFormat(
@@ -192,7 +195,6 @@ def _make_consumer(adapter, chat_id, loop, streamer):
     consumer._suppress_whole_file = False
     consumer._task = None
     consumer._lock = threading.Lock()
-    consumer._strip_markdown = None
     return consumer
 
 
@@ -350,6 +352,69 @@ class TestStreamerFormatAndLooping:
         finally:
             tts_streaming.resolve_streaming_provider = original_resolve
             loop.close()
+
+    def test_pronunciation_config_reaches_streaming_provider_without_rechunking(self):
+        async def run(loop):
+            streamer = FakeStreamer(chunks_per_clause=1)
+            adapter = FakeVoiceAdapter()
+            import tools.tts_streaming as tts_streaming
+
+            original_resolve = tts_streaming.resolve_streaming_provider
+            tts_streaming.resolve_streaming_provider = lambda *_args, **_kwargs: streamer
+            try:
+                protected = "```secret code```"
+                config = {
+                    "pronunciation": {
+                        "substitutions": {
+                            "C++": "C plus plus",
+                            "alpha": "beta",
+                            protected: "LEAK",
+                        },
+                    },
+                }
+                consumer = StreamingTTSConsumer(adapter, "chat1", config, loop)
+                consumer.start()
+                consumer.on_delta(f"{protected} Use C++ first. Then alpha second. ")
+                consumer.finish()
+
+                assert await consumer.wait_complete(timeout=5.0) is True
+                assert streamer.spoken_texts == [
+                    "Use C plus plus first.",
+                    "Then beta second.",
+                ]
+            finally:
+                tts_streaming.resolve_streaming_provider = original_resolve
+
+        _run_test(run)
+
+    def test_pronunciation_phrase_survives_gateway_delta_boundary(self):
+        async def run(loop):
+            streamer = FakeStreamer(chunks_per_clause=1)
+            adapter = FakeVoiceAdapter()
+            import tools.tts_streaming as tts_streaming
+
+            original_resolve = tts_streaming.resolve_streaming_provider
+            tts_streaming.resolve_streaming_provider = lambda *_args, **_kwargs: streamer
+            try:
+                config = {
+                    "pronunciation": {
+                        "substitutions": {"Dr. Smith": "Doctor Smith"},
+                    },
+                }
+                consumer = StreamingTTSConsumer(adapter, "chat1", config, loop)
+                consumer.start()
+                consumer.on_delta("Please book an appointment with Dr. ")
+                consumer.on_delta("Smith tomorrow. ")
+                consumer.finish()
+
+                assert await consumer.wait_complete(timeout=5.0) is True
+                assert streamer.spoken_texts == [
+                    "Please book an appointment with Doctor Smith tomorrow.",
+                ]
+            finally:
+                tts_streaming.resolve_streaming_provider = original_resolve
+
+        _run_test(run)
 
 
 class TestGatewayIntegrationSeam:
