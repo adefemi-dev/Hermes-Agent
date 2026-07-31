@@ -464,6 +464,59 @@ def test_slash_exec_rejects_skill_commands(server):
     assert "skill command" in resp["error"]["message"]
 
 
+def test_command_dispatch_loads_stacked_skill_invocations(server):
+    """Desktop/TUI command.dispatch loads every leading skill, matching CLI/gateway."""
+    sid = "test-session"
+    server._sessions[sid] = {"session_key": sid, "agent": None}
+    fake_skills = {
+        "/nature-figure": {"name": "nature-figure", "description": "Nature figures"},
+        "/academic-plotting": {
+            "name": "academic-plotting",
+            "description": "Academic plots",
+        },
+    }
+    stacked_message = (
+        '[IMPORTANT: The user has invoked the following skills: "nature-figure", '
+        '"academic-plotting".]\n\nPlot the results'
+    )
+
+    with (
+        patch("agent.skill_commands.scan_skill_commands", return_value=fake_skills),
+        patch("agent.skill_commands.get_skill_commands", return_value=fake_skills),
+        patch.object(
+            server,
+            "_skill_scaffold_projection",
+            return_value="/nature-figure /academic-plotting — Plot the results",
+        ),
+        patch(
+            "agent.skill_commands.build_stacked_skill_invocation_message",
+            return_value=(stacked_message, ["nature-figure", "academic-plotting"], []),
+        ) as build_stacked,
+    ):
+        resp = server.handle_request({
+            "id": "stacked-skills",
+            "method": "command.dispatch",
+            "params": {
+                "name": "nature-figure",
+                "arg": "/academic-plotting Plot the results",
+                "session_id": sid,
+            },
+        })
+
+    assert "error" not in resp
+    assert resp["result"]["type"] == "skill"
+    assert resp["result"]["message"] == stacked_message
+    assert (
+        resp["result"]["display"]
+        == "/nature-figure /academic-plotting — Plot the results"
+    )
+    build_stacked.assert_called_once_with(
+        ["/nature-figure", "/academic-plotting"],
+        "Plot the results",
+        task_id=sid,
+    )
+
+
 def test_command_dispatch_queue_sends_message(server):
     """command.dispatch /queue returns {type: 'send', message: ...} for the TUI."""
     sid = "test-session"
