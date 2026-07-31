@@ -7360,7 +7360,7 @@ def _claim_or_reuse_live(
     resume lock, or — if a concurrent resume already won — release ``lease`` and
     return the winner for the caller to reuse."""
     with _session_resume_lock:
-        live = _find_live_session_by_key(session_key)
+        live = _find_live_session_by_key(session_key, record.get("profile_home"))
         if live is not None:
             if lease is not None:
                 lease.release()
@@ -7465,9 +7465,14 @@ def _session_lookup_key(session: dict, *, fallback: str = "") -> str:
     )
 
 
-def _find_live_session_by_key(session_key: str) -> tuple[str, dict] | None:
+def _find_live_session_by_key(
+    session_key: str,
+    profile_home: str | None = None,
+) -> tuple[str, dict] | None:
     for sid, session in list(_sessions.items()):
         if session.get("_finalized"):
+            continue
+        if profile_home is not None and session.get("profile_home") != profile_home:
             continue
         if _session_lookup_key(session, fallback=sid) == session_key:
             return sid, session
