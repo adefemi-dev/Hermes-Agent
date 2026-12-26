@@ -1065,41 +1065,60 @@ class TestBuildAnthropicKwargs:
         )
         assert kwargs["model"] == "claude-sonnet-4-20250514"
 
-    def test_fast_mode_oauth_default_omits_context_1m_beta(self):
-        """Default OAuth fast-mode avoids context-1m for subscriptions without it."""
+    @pytest.mark.parametrize("is_oauth", [False, True])
+    def test_fast_mode_sets_speed_without_overriding_betas(self, is_oauth):
+        """Fast mode needs no beta header, so the client's own betas (OAuth,
+        context-1m recovery) must not be replaced per request."""
         kwargs = build_anthropic_kwargs(
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             messages=[{"role": "user", "content": "Hi"}],
             tools=None,
             max_tokens=4096,
             reasoning_config=None,
-            is_oauth=True,
+            is_oauth=is_oauth,
             fast_mode=True,
         )
-        betas = kwargs["extra_headers"]["anthropic-beta"]
-        assert "fast-mode-2026-02-01" in betas
-        assert "oauth-2025-04-20" in betas
-        assert "context-1m-2025-08-07" not in betas
+        assert kwargs["extra_body"]["speed"] == "fast"
+        assert "extra_headers" not in kwargs
 
-    def test_fast_mode_oauth_drop_context_1m_beta_strips_only_1m(self):
-        """drop_context_1m_beta=True strips context-1m from fast-mode
-        extra_headers while preserving every other OAuth + fast-mode beta."""
-        kwargs = build_anthropic_kwargs(
-            model="claude-opus-4-6",
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5.6", "claude-fable-5-1", "claude-fable-5-2",
+            "claude-mythos-5-2", "claude-opus-6", "claude-saga-2",
+        ],
+    )
+    @pytest.mark.parametrize("choice", ["required", "get_weather"])
+    def test_forced_tool_choice_becomes_auto_where_rejected(self, model, choice):
+        assert self._tool_choice(model, choice) == {"type": "auto"}
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-haiku-5-5",
+            "claude-opus-4-8", "claude-sonnet-4.6", "claude-opus-4-20250514",
+            "claude-3-7-sonnet", "MiniMax-M2",
+        ],
+    )
+    def test_forced_tool_choice_kept_where_accepted(self, model):
+        assert self._tool_choice(model, "required") == {"type": "any"}
+        assert self._tool_choice(model, "get_weather") == {
+            "type": "tool", "name": "get_weather",
+        }
+
+    @staticmethod
+    def _tool_choice(model, choice):
+        return build_anthropic_kwargs(
+            model=model,
             messages=[{"role": "user", "content": "Hi"}],
-            tools=None,
+            tools=[{"type": "function", "function": {
+                "name": "get_weather", "description": "d",
+                "parameters": {"type": "object", "properties": {}}}}],
             max_tokens=4096,
             reasoning_config=None,
-            is_oauth=True,
-            fast_mode=True,
-            drop_context_1m_beta=True,
-        )
-        betas = kwargs["extra_headers"]["anthropic-beta"]
-        assert "context-1m-2025-08-07" not in betas
-        assert "fast-mode-2026-02-01" in betas
-        assert "oauth-2025-04-20" in betas
-        assert "claude-code-20250219" in betas
-        assert "interleaved-thinking-2025-05-14" in betas
+            tool_choice=choice,
+        )["tool_choice"]
 
     def test_reasoning_config_maps_to_manual_thinking_for_pre_4_6_models(self):
         kwargs = build_anthropic_kwargs(
@@ -1195,23 +1214,19 @@ class TestBuildAnthropicKwargs:
         assert _forbids_sampling_params("claude-sonnet-4-5") is False
 
     def test_supports_fast_mode_predicate(self):
-        """Fast mode is Opus 4.6 only — Opus 4.7 and others must be excluded.
-
-        For Opus 4.8 the fast variant is a separate model ID
-        (anthropic/claude-opus-4.8-fast) routed through the normal model
-        field, NOT via the ``speed: "fast"`` request parameter. So
-        ``_supports_fast_mode`` (which gates the parameter) must stay
-        False for both opus-4-8 and opus-4-8-fast.
+        """Only the models the fast mode docs list for the Claude API, minus
+        Opus 5, which needs account access. ``-fast`` IDs are separate models
+        that must not be sent the ``speed`` parameter.
         """
         from agent.anthropic_adapter import _supports_fast_mode
-        assert _supports_fast_mode("claude-opus-4-6") is True
-        assert _supports_fast_mode("anthropic/claude-opus-4-6") is True
-        assert _supports_fast_mode("claude-opus-4-7") is False
-        assert _supports_fast_mode("claude-opus-4-8") is False
-        assert _supports_fast_mode("claude-opus-4-8-fast") is False
-        assert _supports_fast_mode("claude-sonnet-4-6") is False
-        assert _supports_fast_mode("claude-haiku-4-5") is False
-        assert _supports_fast_mode("") is False
+        for m in ("claude-opus-5-5", "anthropic/claude-opus-5.5",
+                  "claude-fable-5-2", "claude-mythos-5-2"):
+            assert _supports_fast_mode(m) is True, m
+        for m in ("claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
+                  "claude-opus-4-8-fast", "claude-opus-5", "claude-opus-5-6",
+                  "claude-opus-5-5-fast", "claude-fable-5", "claude-fable-5-1",
+                  "claude-sonnet-5-6", "claude-haiku-5-5", ""):
+            assert _supports_fast_mode(m) is False, m
 
     def test_fable_class_models_route_as_adaptive_thinking(self):
         """Invariant: unknown/new Claude models default to the modern (4.7+)
@@ -1280,34 +1295,29 @@ class TestBuildAnthropicKwargs:
             assert _supports_xhigh_effort(m) is False, m
             assert _forbids_sampling_params(m) is False, m
 
-    def test_fast_mode_omitted_for_unsupported_model(self):
-        """fast_mode=True on Opus 4.7 must NOT inject speed=fast (API 400s)."""
+    @pytest.mark.parametrize("model", ["claude-opus-4-6", "claude-opus-4-7", "claude-opus-5-6"])
+    def test_fast_mode_omitted_for_unsupported_model(self, model):
         kwargs = build_anthropic_kwargs(
-            model="claude-opus-4-7",
+            model=model,
             messages=[{"role": "user", "content": "hi"}],
             tools=None,
             max_tokens=1024,
             reasoning_config=None,
             fast_mode=True,
         )
-        # extra_body either absent or doesn't carry "speed"
         assert "speed" not in kwargs.get("extra_body", {})
-        # No fast-mode beta header should be added either
-        beta_header = (kwargs.get("extra_headers") or {}).get("anthropic-beta", "")
-        assert "fast-mode-2026-02-01" not in beta_header
 
-    def test_fast_mode_still_applied_on_opus_46(self):
-        """Regression guard — fast mode must still work on Opus 4.6."""
+    def test_fast_mode_omitted_for_third_party_endpoint(self):
         kwargs = build_anthropic_kwargs(
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             messages=[{"role": "user", "content": "hi"}],
             tools=None,
             max_tokens=1024,
             reasoning_config=None,
+            base_url="https://proxy.example.com/anthropic",
             fast_mode=True,
         )
-        assert kwargs.get("extra_body", {}).get("speed") == "fast"
-        assert "fast-mode-2026-02-01" in kwargs["extra_headers"]["anthropic-beta"]
+        assert "speed" not in kwargs.get("extra_body", {})
 
     def test_reasoning_disabled(self):
         kwargs = build_anthropic_kwargs(
