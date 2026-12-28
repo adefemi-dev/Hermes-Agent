@@ -1322,6 +1322,7 @@ class SessionStore:
                         message.get("platform_message_id") or message.get("message_id")
                     ),
                     observed=bool(message.get("observed")),
+                    user_steer=message.get("_user_steer"),
                 )
             except Exception as e:
                 logger.debug("Session DB operation failed: %s", e)

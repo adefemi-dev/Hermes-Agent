@@ -19,12 +19,12 @@ Complete guide to configuring Guidance with different LLM backends.
 from guidance import models
 
 # Using environment variable
-lm = models.Anthropic("claude-sonnet-4-5-20250929")
+lm = models.Anthropic("claude-sonnet-4-6")
 # Reads ANTHROPIC_API_KEY from environment
 
 # Explicit API key
 lm = models.Anthropic(
-    model="claude-sonnet-4-5-20250929",
+    model="claude-sonnet-4-6",
     api_key="your-api-key-here"
 )
 ```
@@ -32,24 +32,21 @@ lm = models.Anthropic(
 #### Available Models
 
 ```python
-# Claude 3.5 Sonnet (Latest, recommended)
-lm = models.Anthropic("claude-sonnet-4-5-20250929")
+# Claude Sonnet 4.6
+lm = models.Anthropic("claude-sonnet-4-6")
 
-# Claude 3.7 Sonnet (Fast, cost-effective)
-lm = models.Anthropic("claude-sonnet-3.7-20250219")
+# Claude Opus 4.6 (more capable, higher cost)
+lm = models.Anthropic("claude-opus-4-6")
 
-# Claude 3 Opus (Most capable)
-lm = models.Anthropic("claude-3-opus-20240229")
-
-# Claude 3.5 Haiku (Fastest, cheapest)
-lm = models.Anthropic("claude-3-5-haiku-20241022")
+# Claude Haiku 4.5 (faster, cheaper)
+lm = models.Anthropic("claude-haiku-4-5")
 ```
 
 #### Configuration Options
 
 ```python
 lm = models.Anthropic(
-    model="claude-sonnet-4-5-20250929",
+    model="claude-sonnet-4-6",
     api_key="your-api-key",
     max_tokens=4096,           # Max tokens to generate
     temperature=0.7,            # Sampling temperature (0-1)
@@ -64,7 +61,7 @@ lm = models.Anthropic(
 ```python
 from guidance import models, system, user, assistant, gen
 
-lm = models.Anthropic("claude-sonnet-4-5-20250929")
+lm = models.Anthropic("claude-sonnet-4-6")
 
 with system():
     lm += "You are a helpful assistant."
@@ -393,7 +390,7 @@ lm = LlamaCpp("phi-4-mini-instruct.Q4_K_M.gguf")
 ```python
 from guidance import models, gen
 
-lm = models.Anthropic("claude-sonnet-4-5-20250929")
+lm = models.Anthropic("claude-sonnet-4-6")
 
 # Use lower max_tokens (faster response)
 lm += gen(max_tokens=100)  # Instead of 1000
@@ -407,7 +404,7 @@ for chunk in lm.stream(gen(max_tokens=500)):
 
 ```python
 # Use cheaper models
-lm = models.Anthropic("claude-3-5-haiku-20241022")  # vs Sonnet
+lm = models.Anthropic("claude-haiku-4-5")  # vs Sonnet
 lm = models.OpenAI("gpt-4o-mini")  # vs gpt-4o
 
 # Reduce context size
@@ -535,7 +532,7 @@ import logging
 logging.basicConfig(level=logging.DEBUG)
 
 # Check backend info
-lm = models.Anthropic("claude-sonnet-4-5-20250929")
+lm = models.Anthropic("claude-sonnet-4-6")
 print(f"Model: {lm.model_name}")
 print(f"Backend: {lm.backend}")
 

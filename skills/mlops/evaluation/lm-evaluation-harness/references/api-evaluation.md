@@ -22,7 +22,7 @@ The lm-evaluation-harness supports evaluating API-based models through a unified
 |----------|------------|---------------|----------|
 | OpenAI (completions) | `openai-completions` | All | ✅ Yes |
 | OpenAI (chat) | `openai-chat-completions` | `generate_until` only | ❌ No |
-| Anthropic (completions) | `anthropic-completions` | All | ❌ No |
+| Anthropic (completions) | `anthropic-completions` | `generate_until` only (Claude 2.x, retired) | ❌ No |
 | Anthropic (chat) | `anthropic-chat` | `generate_until` only | ❌ No |
 | Local (OpenAI-compatible) | `local-completions` | Depends on server | Varies |
 
@@ -121,26 +121,21 @@ print(f"Estimated cost: ${total_cost:.2f}")
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-### Completion Models (Legacy)
+### Chat Models
 
-```bash
-lm_eval --model anthropic-completions \
-  --model_args model=claude-2.1 \
-  --tasks lambada_openai,hellaswag \
-  --batch_size auto
-```
+Use the `anthropic-chat` backend. The older `anthropic-completions` backend is for the Text Completions API and Claude 2.x models, which are retired.
 
-### Chat Models (Recommended)
-
-**Available models**: `claude-3-5-sonnet-20241022`, `claude-3-opus-20240229`, `claude-3-sonnet-20240229`, `claude-3-haiku-20240307`
+**Pick a model the backend can call**: `claude-haiku-4-5`, `claude-sonnet-4-6` or `claude-opus-4-6`. As of lm-eval 0.4.13, `anthropic-chat` always sends `temperature` (default 0) and reads the text of every content block. Newer Claude models reject `temperature: 0`, and most think by default, which adds blocks that have no text. To evaluate one of those, subclass the backend (see [Custom API Implementation](#custom-api-implementation)).
 
 ```bash
 lm_eval --model anthropic-chat \
-  --model_args model=claude-3-5-sonnet-20241022 \
-  --tasks mmlu,gsm8k,humaneval \
-  --num_fewshot 5 \
-  --batch_size auto
+  --model_args model=claude-sonnet-4-6 \
+  --tasks gsm8k,ifeval \
+  --apply_chat_template \
+  --batch_size 1
 ```
+
+**Supported**: `generate_until` tasks only. Multiple-choice tasks that need loglikelihood, such as `mmlu` and `hellaswag`, raise `NotImplementedError`.
 
 **Aliases**: `anthropic-chat-completions` (same as `anthropic-chat`)
 
@@ -148,33 +143,34 @@ lm_eval --model anthropic-chat \
 
 ```bash
 lm_eval --model anthropic-chat \
-  --model_args \
-    model=claude-3-5-sonnet-20241022,\
-    base_url=https://api.anthropic.com,\
-    num_concurrent=5,\
-    max_retries=3,\
-    timeout=60
+  --model_args model=claude-sonnet-4-6,num_concurrent=5,max_retries=3,timeout=60 \
+  --tasks gsm8k \
+  --apply_chat_template
 ```
+
+`base_url` defaults to `https://api.anthropic.com/v1/messages`. If you override it, give the full endpoint path.
 
 ### Cost Management
 
-Anthropic pricing (as of 2024):
-- Claude 3.5 Sonnet: $3.00 / 1M input, $15.00 / 1M output
-- Claude 3 Opus: $15.00 / 1M input, $75.00 / 1M output
-- Claude 3 Haiku: $0.25 / 1M input, $1.25 / 1M output
+Prices per million tokens, checked December 2026 (see https://platform.claude.com/docs/en/about-claude/pricing):
+- Claude Haiku 4.5: $1.00 input, $5.00 output
+- Claude Sonnet 4.6: $3.00 input, $15.00 output
+- Claude Opus 4.6: $5.00 input, $25.00 output
 
 **Budget-friendly strategy**:
 ```bash
 # Test on small sample first
 lm_eval --model anthropic-chat \
-  --model_args model=claude-3-haiku-20240307 \
-  --tasks mmlu \
+  --model_args model=claude-haiku-4-5 \
+  --tasks gsm8k \
+  --apply_chat_template \
   --limit 100
 
-# Then run full eval on best model
+# Then run full eval on the model you care about
 lm_eval --model anthropic-chat \
-  --model_args model=claude-3-5-sonnet-20241022 \
-  --tasks mmlu \
+  --model_args model=claude-opus-4-6 \
+  --tasks gsm8k \
+  --apply_chat_template \
   --num_fewshot 5
 ```
 
@@ -369,12 +365,13 @@ lm_eval --model openai-chat-completions \
   --gen_kwargs temperature=0.0
 ```
 
-Or use `seed` for sampling:
+The Claude API has no `seed` parameter, so for Claude keep `temperature=0` and expect small differences between runs:
 ```bash
 lm_eval --model anthropic-chat \
-  --model_args model=claude-3-5-sonnet-20241022 \
+  --model_args model=claude-sonnet-4-6 \
   --tasks gsm8k \
-  --gen_kwargs temperature=0.7,seed=42
+  --apply_chat_template \
+  --gen_kwargs temperature=0.0
 ```
 
 ### Caching

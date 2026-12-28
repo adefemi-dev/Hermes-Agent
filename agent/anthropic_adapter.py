@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import platform
+import re
 import secrets
 import stat
 import subprocess
@@ -117,7 +118,19 @@ def _is_claude_model(model: str | None) -> bool:
     return "claude" in (model or "").lower()
 
 
-_FAST_MODE_SUPPORTED_SUBSTRINGS = ("opus-4-6", "opus-4.6")
+# Models that take ``speed: "fast"`` on the native Claude API without a beta
+# header. Opus 5 is left out: it is a research preview that needs account access.
+_FAST_MODE_SUPPORTED_SUBSTRINGS = (
+    "opus-5-5", "opus-5.5",
+    "fable-5-2", "fable-5.2",
+    "mythos-5-2", "mythos-5.2",
+)
+
+# Matches the family and version in Claude model names, e.g. "claude-opus-5-5",
+# "claude-sonnet-4.6" or "claude-opus-4-20250514" (date, so no minor version).
+_CLAUDE_VERSION_RE = re.compile(
+    r"claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)"
+)
 
 # ── Max output token limits per Anthropic model ───────────────────────
 # Source: Anthropic docs + Cline model catalog.  Anthropic's API requires
@@ -292,12 +305,35 @@ def _forbids_sampling_params(model: str) -> bool:
 def _supports_fast_mode(model: str) -> bool:
     """Return True for models that support Anthropic Fast Mode (speed=fast).
 
-    Per Anthropic docs, fast mode is currently supported on Opus 4.6 only.
-    Sending ``speed: "fast"`` to any other Claude model (including Opus 4.7)
-    returns HTTP 400. This guard prevents silently 400'ing when stale config
-    or older callers leave fast mode enabled across a model upgrade.
+    See https://platform.claude.com/docs/en/build-with-claude/fast-mode for the
+    list. Other Claude models reject ``speed: "fast"``, so this guard keeps a
+    stale config or an older caller from breaking requests after a model
+    change. IDs ending in ``-fast`` are separate models that must not be sent
+    ``speed`` as well.
     """
-    return any(v in model for v in _FAST_MODE_SUPPORTED_SUBSTRINGS)
+    m = (model or "").lower()
+    return not m.endswith("-fast") and any(
+        v in m for v in _FAST_MODE_SUPPORTED_SUBSTRINGS
+    )
+
+
+def _rejects_forced_tool_choice(model: str | None) -> bool:
+    """Return True for Claude models that 400 on ``tool_choice`` any/tool.
+
+    Opus and Sonnet 5.5+ and Fable and Mythos 5.1+ only accept ``auto`` and
+    ``none``. Haiku, and everything up to Opus/Sonnet/Fable/Mythos 5, still
+    accept a forced choice. Claude names we can't parse are treated as new, in
+    line with the other capability checks in this module. Non-Claude models on
+    Anthropic-compatible endpoints are unaffected.
+    """
+    m = (model or "").lower()
+    if not _is_claude_model(m) or "claude-3" in m or "haiku" in m:
+        return False
+    match = _CLAUDE_VERSION_RE.search(m)
+    if not match:
+        return True
+    version = (int(match.group(2)), int(match.group(3) or 0))
+    return version > (5, 0)
 
 
 # Beta headers for enhanced features that are safe on ordinary/native Anthropic
@@ -325,11 +361,6 @@ _TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14"
 # 1M context beta. Native Anthropic does not get this by default because some
 # subscriptions reject it, but Bedrock/Azure still need it for 1M context.
 _CONTEXT_1M_BETA = "context-1m-2025-08-07"
-
-# Fast mode beta — enables the ``speed: "fast"`` request parameter for
-# significantly higher output token throughput on Opus 4.6 (~2.5x).
-# See https://platform.claude.com/docs/en/build-with-claude/fast-mode
-_FAST_MODE_BETA = "fast-mode-2026-02-01"
 
 # Additional beta headers required for OAuth/subscription auth.
 # Matches what Claude Code (and pi-ai / OpenCode) send.
@@ -1866,7 +1897,9 @@ def _convert_tool_message_to_result(
     Mutates ``result`` in place — either appends a new user message or extends
     the trailing user message's tool_result list.
     """
-    content = m.get("content", "")
+    from agent.prompt_builder import split_user_steer
+
+    content, steer_marker = split_user_steer(m)
     multimodal_blocks: Optional[List[Dict[str, Any]]] = None
     if isinstance(content, dict) and content.get("_multimodal"):
         multimodal_blocks = _content_parts_to_anthropic_blocks(
@@ -1914,9 +1947,17 @@ def _convert_tool_message_to_result(
         and result[-1]["content"]
         and result[-1]["content"][0].get("type") == "tool_result"
     ):
-        result[-1]["content"].append(tool_result)
+        # The API wants every tool_result ahead of any text in the message.
+        blocks = result[-1]["content"]
+        insert_at = len(blocks)
+        while insert_at and blocks[insert_at - 1].get("type") != "tool_result":
+            insert_at -= 1
+        blocks.insert(insert_at, tool_result)
     else:
         result.append({"role": "user", "content": [tool_result]})
+    if steer_marker:
+        # Sent as the user's own text block, not as tool output.
+        result[-1]["content"].append({"type": "text", "text": steer_marker})
 
 
 def _convert_user_message(content: Any) -> Dict[str, Any]:
@@ -2297,10 +2338,12 @@ def build_anthropic_kwargs(
     When *base_url* points to a third-party Anthropic-compatible endpoint,
     thinking block signatures are stripped (they are Anthropic-proprietary).
 
-    When *fast_mode* is True, adds ``extra_body["speed"] = "fast"`` and the
-    fast-mode beta header for ~2.5x faster output throughput on Opus 4.6.
-    Currently only supported on native Anthropic endpoints (not third-party
-    compatible ones).
+    When *fast_mode* is True, adds ``extra_body["speed"] = "fast"`` on models
+    that support it (see ``_supports_fast_mode``) and only on native Anthropic
+    endpoints, not third-party compatible ones.
+
+    *drop_context_1m_beta* is accepted for callers but has no effect here: beta
+    headers are set on the client (see ``build_anthropic_client``).
     """
     system, anthropic_messages = convert_messages_to_anthropic(
         messages, base_url=base_url, model=model
@@ -2379,6 +2422,15 @@ def build_anthropic_kwargs(
 
     if anthropic_tools:
         kwargs["tools"] = anthropic_tools
+        # Newer Claude models reject a forced tool choice with a 400. Fall back
+        # to auto: the model may then answer without a call, so callers that
+        # need one should also ask for it in the prompt.
+        if tool_choice not in (None, "auto", "none") and _rejects_forced_tool_choice(model):
+            logger.warning(
+                "%s does not accept a forced tool_choice (%s); using auto",
+                model, tool_choice,
+            )
+            tool_choice = "auto"
         # Map OpenAI tool_choice to Anthropic format
         if tool_choice == "auto" or tool_choice is None:
             kwargs["tool_choice"] = {"type": "auto"}
@@ -2447,28 +2499,17 @@ def build_anthropic_kwargs(
         for _sampling_key in ("temperature", "top_p", "top_k"):
             kwargs.pop(_sampling_key, None)
 
-    # ── Fast mode (Opus 4.6 only) ────────────────────────────────────
-    # Adds extra_body.speed="fast" + the fast-mode beta header for ~2.5x
-    # output speed. Per Anthropic docs, fast mode is only supported on
-    # Opus 4.6 — Opus 4.7 and other models 400 on the speed parameter.
+    # ── Fast mode ────────────────────────────────────────────────────
+    # Adds extra_body.speed="fast" for up to 2.5x output speed on the models
+    # in _FAST_MODE_SUPPORTED_SUBSTRINGS. No beta header is needed for them.
     # Only for native Anthropic endpoints — third-party providers would
-    # reject the unknown beta header and speed parameter.
+    # reject the unknown speed parameter.
     if (
         fast_mode
         and not _is_third_party_anthropic_endpoint(base_url)
         and _supports_fast_mode(model)
     ):
         kwargs.setdefault("extra_body", {})["speed"] = "fast"
-        # Build extra_headers with ALL applicable betas (the per-request
-        # extra_headers override the client-level anthropic-beta header).
-        betas = list(_common_betas_for_base_url(
-            base_url,
-            drop_context_1m_beta=drop_context_1m_beta,
-        ))
-        if is_oauth:
-            betas.extend(_OAUTH_ONLY_BETAS)
-        betas.append(_FAST_MODE_BETA)
-        kwargs["extra_headers"] = {"anthropic-beta": ",".join(betas)}
 
     return kwargs
 

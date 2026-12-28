@@ -1964,10 +1964,10 @@ def _is_openai_fast_model(model_id: Optional[str]) -> bool:
 # Models that support Anthropic Fast Mode (speed="fast").
 # See https://platform.claude.com/docs/en/build-with-claude/fast-mode
 #
-# Pattern-based matching — any claude-* model is eligible. The anthropic
-# adapter gates speed=fast on native Anthropic endpoints only (see
-# _is_third_party_anthropic_endpoint in agent/anthropic_adapter.py), so
-# third-party proxies that would reject the beta header are protected.
+# The model list lives in agent/anthropic_adapter.py. The adapter also gates
+# speed=fast on native Anthropic endpoints only (see
+# _is_third_party_anthropic_endpoint), so third-party proxies that would
+# reject the parameter are protected.
 
 
 def _strip_vendor_prefix(model_id: str) -> str:
@@ -1986,20 +1986,16 @@ def model_supports_fast_mode(model_id: Optional[str]) -> bool:
 def _is_anthropic_fast_model(model_id: Optional[str]) -> bool:
     """Return True if the model accepts the Anthropic Fast Mode ``speed`` param.
 
-    This gates the *speed=fast request parameter*, which Anthropic supports on
-    Opus 4.6 only (Opus 4.7 explicitly 400s). It is deliberately NOT a general
-    "is this a fast model" check: for Opus 4.8 the fast offering is a SEPARATE
-    model id (``…-opus-4.8-fast``) selected via the model field, not the speed
-    parameter — see ``agent.anthropic_adapter._supports_fast_mode`` and its
-    test. Keep this in lock-step with that adapter gate so the UI never shows a
-    Fast toggle that the runtime would silently drop.
+    This gates the *speed=fast request parameter* and follows
+    ``agent.anthropic_adapter._supports_fast_mode``, so the UI never shows a
+    Fast toggle that the runtime would silently drop. It is NOT a general "is
+    this a fast model" check: IDs ending in ``-fast`` are separate models
+    selected through the model field.
     """
-    raw = _strip_vendor_prefix(str(model_id or ""))
-    base = raw.split(":")[0]
-    if not base.startswith("claude-"):
-        return False
-    # Only Opus 4.6 supports the speed=fast parameter at present.
-    return "opus-4-6" in base or "opus-4.6" in base
+    from agent.anthropic_adapter import _supports_fast_mode
+
+    base = _strip_vendor_prefix(str(model_id or "")).split(":")[0]
+    return base.startswith("claude-") and _supports_fast_mode(base)
 
 
 def resolve_fast_mode_overrides(model_id: Optional[str]) -> dict[str, Any] | None:
@@ -2007,7 +2003,7 @@ def resolve_fast_mode_overrides(model_id: Optional[str]) -> dict[str, Any] | Non
 
     Returns provider-appropriate overrides:
     - OpenAI models: ``{"service_tier": "priority"}`` (Priority Processing)
-    - Anthropic models: ``{"speed": "fast"}`` (Anthropic Fast Mode beta)
+    - Anthropic models: ``{"speed": "fast"}`` (Anthropic Fast Mode)
 
     The overrides are injected into the API request kwargs by
     ``_build_api_kwargs`` in run_agent.py — each API path handles its own
